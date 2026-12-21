@@ -17,6 +17,7 @@
 
   const state = {
     user: null,
+    authEnabled: true,
     view: "dashboard",
     globalGroup: "",
     // Screens
@@ -127,6 +128,118 @@
     }[c]));
   }
 
+  function safeHttpUrl(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return "";
+    try {
+      const u = new URL(s, window.location.origin);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        if (/^https?:\/\//i.test(s) || (s.startsWith("/") && !s.startsWith("//"))) return u.href;
+      }
+    } catch {}
+    return "";
+  }
+
+  const _ALLOWED_HTML_TAGS = new Set([
+    "B","STRONG","I","EM","U","S","STRIKE","DEL","BR","P","DIV","SPAN","FONT",
+    "UL","OL","LI","H1","H2","H3","H4","H5","H6","TABLE","THEAD","TBODY","TFOOT",
+    "TR","TD","TH","SUB","SUP","HR","A",
+  ]);
+  const _DROP_HTML_TAGS = new Set([
+    "SCRIPT","STYLE","IFRAME","SVG","MATH","OBJECT","EMBED","TEMPLATE","FORM",
+    "INPUT","BUTTON","TEXTAREA","SELECT","OPTION","META","LINK","BASE","NOSCRIPT",
+    "TITLE","HEAD","APPLET","FRAME","FRAMESET","AUDIO","VIDEO","SOURCE","TRACK","CANVAS","PORTAL",
+  ]);
+  const _ALLOWED_CSS_PROPS = new Set([
+    "font-family","font-size","font-weight","font-style","text-decoration","color",
+    "background-color","line-height","letter-spacing","text-align","direction",
+    "text-shadow","border","border-top","border-right","border-bottom","border-left",
+    "border-color","border-style","border-width","border-radius","padding","padding-top",
+    "padding-right","padding-bottom","padding-left","margin","margin-top","margin-right",
+    "margin-bottom","margin-left","opacity","pointer-events","height","width","min-height",
+    "max-width","vertical-align","white-space","word-break","overflow-wrap",
+  ]);
+  const _UNSAFE_CSS_RE = /(url\s*\(|expression\s*\(|@import|javascript:|vbscript:|data:|behavior\s*:|-moz-binding|[{}\\])/i;
+
+  function sanitizeCssDecl(raw) {
+    if (!raw || typeof raw !== "string" || raw.includes("{") || raw.includes("}")) return "";
+    const out = [];
+    for (const pair of raw.split(";")) {
+      const idx = pair.indexOf(":");
+      if (idx < 0) continue;
+      const k = pair.slice(0, idx).trim().toLowerCase();
+      const v = pair.slice(idx + 1).replace(/[\x00-\x1f\x7f]/g, "").trim();
+      if (!k || !v || !_ALLOWED_CSS_PROPS.has(k) || _UNSAFE_CSS_RE.test(v)) continue;
+      if (v.includes('"') && k !== "font-family") continue;
+      out.push(`${k}: ${v}`);
+    }
+    return out.length ? out.join("; ") + ";" : "";
+  }
+
+  function sanitizeHtml(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const doc = new DOMParser().parseFromString(`<body>${raw}</body>`, "text/html");
+    const walk = (node) => {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 1) {
+          const tag = child.tagName.toUpperCase();
+          if (_DROP_HTML_TAGS.has(tag)) {
+            child.remove();
+            continue;
+          }
+          if (!_ALLOWED_HTML_TAGS.has(tag)) {
+            const frag = doc.createDocumentFragment();
+            walk(child);
+            while (child.firstChild) frag.appendChild(child.firstChild);
+            child.replaceWith(frag);
+            continue;
+          }
+          for (const attr of Array.from(child.attributes)) {
+            const k = attr.name.toLowerCase();
+            if (k.startsWith("on")) { child.removeAttribute(attr.name); continue; }
+            if (k === "style") {
+              const sc = sanitizeCssDecl(attr.value);
+              if (sc) child.setAttribute("style", sc); else child.removeAttribute("style");
+              continue;
+            }
+            if (tag === "A" && k === "href") {
+              const u = safeHttpUrl(attr.value);
+              if (u) child.setAttribute("href", u); else child.removeAttribute("href");
+              continue;
+            }
+            if (tag === "A" && (k === "target" || k === "rel")) {
+              if (k === "target" && attr.value === "_blank") child.setAttribute("rel", "noopener noreferrer");
+              else if (k === "target" && attr.value !== "_self") child.removeAttribute("target");
+              continue;
+            }
+            if (tag === "FONT" && ["color","face","size"].includes(k)) {
+              if (_UNSAFE_CSS_RE.test(attr.value)) child.removeAttribute(attr.name);
+              continue;
+            }
+            if ((tag === "TD" || tag === "TH") && ["colspan","rowspan","align","valign"].includes(k)) {
+              if ((k === "colspan" || k === "rowspan") && !/^\d+$/.test(attr.value)) child.removeAttribute(attr.name);
+              continue;
+            }
+            if (tag === "TABLE" && ["border","cellpadding","cellspacing","align"].includes(k)) continue;
+            if (["dir","lang","title"].includes(k)) continue;
+            child.removeAttribute(attr.name);
+          }
+          walk(child);
+        } else if (child.nodeType === 8) {
+          child.remove();
+        }
+      }
+    };
+    walk(doc.body);
+    return doc.body.innerHTML;
+  }
+
+  function stripHtmlToText(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const doc = new DOMParser().parseFromString(`<body>${raw}</body>`, "text/html");
+    return (doc.body.textContent || "").trim();
+  }
+
   function fmtBytes(b) {
     if (!b) return "—";
     if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
@@ -218,22 +331,34 @@
       err.status = 401;
       throw err;
     }
+    const raw = await res.text();
+    let parsed = null;
+    if (raw) {
+      try { parsed = JSON.parse(raw); } catch {}
+    }
     if (!res.ok) {
       let detail = "";
-      try {
-        const j = await res.json();
-        detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail || j);
-      } catch {
-        detail = await res.text();
+      if (parsed && typeof parsed === "object") {
+        detail = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail || parsed);
+      } else {
+        detail = raw.trim();
       }
       const err = new Error(detail || `HTTP ${res.status}`);
       err.status = res.status;
       throw err;
     }
-    return res.json();
+    return parsed !== null ? parsed : {};
   }
 
-  function openModal({ title, bodyHtml, footerHtml = "", size = "", onMount = null }) {
+  let _modalOnClose = null;
+
+  function openModal({ title, bodyHtml, footerHtml = "", size = "", onMount = null, onClose = null }) {
+    if (typeof _modalOnClose === "function") {
+      const prev = _modalOnClose;
+      _modalOnClose = null;
+      try { prev(); } catch {}
+    }
+    _modalOnClose = typeof onClose === "function" ? onClose : null;
     const bd = document.getElementById("modal-backdrop");
     const dlg = document.getElementById("modal-dialog");
     const ft = document.getElementById("modal-footer");
@@ -253,8 +378,18 @@
   }
 
   function closeModal() {
-    document.getElementById("modal-backdrop").classList.add("hidden");
+    const bd = document.getElementById("modal-backdrop");
+    if (bd.classList.contains("hidden") && !_modalOnClose) return;
+    bd.classList.add("hidden");
     document.getElementById("modal-body").innerHTML = "";
+    const ft = document.getElementById("modal-footer");
+    ft.innerHTML = "";
+    ft.classList.add("hidden");
+    if (typeof _modalOnClose === "function") {
+      const cb = _modalOnClose;
+      _modalOnClose = null;
+      try { cb(); } catch {}
+    }
   }
 
   function confirmModal({ title = "Confirm Action", message = "", confirmLabel = "Confirm", danger = false, warning = "" }) {
@@ -263,7 +398,6 @@
       const done = (val) => {
         if (settled) return;
         settled = true;
-        closeModal();
         resolve(val);
       };
       openModal({
@@ -278,13 +412,11 @@
           <button type="button" class="btn ${danger ? "btn-danger-solid" : "btn-primary"}" id="cm-ok">${esc(confirmLabel)}</button>
         `,
         onMount: (_b, ft) => {
-          ft.querySelector("#cm-cancel").addEventListener("click", () => done(false));
-          ft.querySelector("#cm-ok").addEventListener("click", () => done(true));
+          ft.querySelector("#cm-cancel").addEventListener("click", () => { done(false); closeModal(); });
+          ft.querySelector("#cm-ok").addEventListener("click", () => { done(true); closeModal(); });
         },
+        onClose: () => done(false),
       });
-      const closeBtn = document.getElementById("modal-close");
-      const onX = () => { closeBtn.removeEventListener("click", onX); done(false); };
-      closeBtn.addEventListener("click", onX);
     });
   }
 
@@ -309,24 +441,33 @@
     return `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>`;
   }
 
+  let _alertBannerKey = "";
+
   // Global Active Emergency Alert Banner + 1s Countdown Ticker
-  function renderGlobalAlertBanner() {
+  function renderGlobalAlertBanner(tickOnly = false) {
     const bar = document.getElementById("global-alert-banner");
     const active = state.alerts.filter(a => a.active);
     if (!active.length) {
       bar.classList.add("hidden");
       bar.innerHTML = "";
+      _alertBannerKey = "";
       return;
     }
-    bar.classList.remove("hidden");
     const a = active[0];
-    const grp = a.active_group_id ? groupById(a.active_group_id) : (a.target_group_id ? groupById(a.target_group_id) : null);
-    const targetTxt = grp ? `${grp.name} (${grp.screen_ids.length} screens)` : `${(a.target_screen_ids || []).length} screen(s)`;
     const remSec = a.end_time ? Math.max(0, Math.floor((Date.parse(a.end_time) - Date.now()) / 1000)) : 0;
+    const key = `${a.id}:${a.name}:${active.length}:${a.end_time || ""}:${a.active_group_id || ""}:${isMIS()}`;
+    if (tickOnly && key === _alertBannerKey) {
+      const codeEl = bar.querySelector("#gab-countdown");
+      if (codeEl) { codeEl.textContent = fmtHMS(remSec); return; }
+    }
+    _alertBannerKey = key;
+    bar.classList.remove("hidden");
+    const grp = a.active_group_id !== null && a.active_group_id !== undefined ? groupById(a.active_group_id) : (a.target_group_id ? groupById(a.target_group_id) : null);
+    const targetTxt = grp ? `${grp.name} (${grp.screen_ids.length} screens)` : `${(a.target_screen_ids || []).length} screen(s)`;
     bar.innerHTML = `
       <div class="global-alert-banner-left">
         <span>&#9888; ACTIVE ALERT: ${esc(a.name)}</span>
-        <span style="opacity:0.9;font-weight:400;">&middot; ${esc(targetTxt)}${a.end_time ? ` &middot; Expires in <code>${fmtHMS(remSec)}</code>` : ""}${active.length > 1 ? ` &middot; (+${active.length - 1} more)` : ""}</span>
+        <span style="opacity:0.9;font-weight:400;">&middot; ${esc(targetTxt)}${a.end_time ? ` &middot; Expires in <code id="gab-countdown">${fmtHMS(remSec)}</code>` : ""}${active.length > 1 ? ` &middot; (+${active.length - 1} more)` : ""}</span>
       </div>
       <div style="display:flex;gap:8px;">
         ${isMIS() ? `<button type="button" class="btn-stop-alert" id="gab-view">Manage</button><button type="button" class="btn-stop-alert" id="gab-stop">Stop Broadcast</button>` : ""}
@@ -338,22 +479,10 @@
     if (sb) sb.addEventListener("click", () => stopAllAlerts());
   }
 
-  async function stopAllAlerts() {
-    const ok = await confirmModal({
-      title: "Stop All Active Emergency Alerts?",
-      message: "All screens currently showing an emergency broadcast will return to their normal schedule.",
-      confirmLabel: "Stop All Broadcasts",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await api("/api/alerts/clear", { method: "POST" });
-      toast("All emergency broadcasts stopped", "ok");
-      await loadAll();
-    } catch (err) { toast(`Failed to stop alerts: ${err.message}`, "err"); }
-  }
+  let _loadGen = 0;
 
   async function loadAll() {
+    const myGen = ++_loadGen;
     const [health, screens, groups, playlists, shows, media, schedules, alerts, activities] = await Promise.all([
       api("/api/health"),
       api("/api/screens"),
@@ -365,6 +494,7 @@
       api("/api/alerts"),
       api("/api/activities?limit=200"),
     ]);
+    if (myGen !== _loadGen) return;
     Object.assign(state, { health, screens, groups, playlists, shows, media, schedules, alerts, activities });
     if (isMIS() && !state.provisionDefaults) {
       api("/api/provision/defaults").then(d => { state.provisionDefaults = d; }).catch(() => {});
@@ -430,9 +560,13 @@
     if (!u) return;
     const mis = isMIS();
     document.querySelectorAll('[data-mis-only="true"]').forEach(el => el.classList.toggle("hidden", !mis));
-    const roleLabel = mis ? "MIS (Full Admin)" : "Marketing (Content & Schedules)";
+    const roleLabel = state.authEnabled
+      ? (mis ? "MIS (Full Admin)" : "Marketing (Content & Schedules)")
+      : "Local Admin (Auth disabled)";
     document.getElementById("user-menu-fullname").textContent = u.display_name || u.username;
     document.getElementById("user-menu-meta").textContent = `${u.username} · ${roleLabel}`;
+    const logoutBtn = document.getElementById("btn-logout");
+    if (logoutBtn) logoutBtn.classList.toggle("hidden", !state.authEnabled);
   }
 
   async function initAuth() {
@@ -440,6 +574,7 @@
     if (res.status === 401) { window.location.href = "/login"; return false; }
     if (!res.ok) throw new Error(`Auth check failed (HTTP ${res.status})`);
     const data = await res.json();
+    state.authEnabled = data.auth_enabled !== false;
     state.user = data.user || null;
     applyUserChrome();
     return Boolean(state.user);
@@ -568,10 +703,12 @@
       if (atVal) q.set("at", atVal);
       return `/player/${encodeURIComponent(screenId)}?${q.toString()}`;
     };
-    const alertBannerHtml = alertUrl
+    const tzName = (state.health && state.health.timezone) || "Local Time";
+    const safeAlertUrl = safeHttpUrl(alertUrl);
+    const alertBannerHtml = safeAlertUrl
       ? `<div style="margin-bottom:10px;padding:8px 12px;border-radius:6px;background:rgba(242,111,38,0.12);border:1px solid rgba(242,111,38,0.35);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
           <span>Live Pis open <strong>${esc(activeAlert.name || "alert URL")}</strong> top-level in Chromium (some external web apps block rendering inside cross-origin iframes).</span>
-          <a class="btn btn-sm btn-primary" href="${esc(alertUrl)}" target="_blank" rel="noopener" style="white-space:nowrap;">Open Live Alert &#8599;</a>
+          <a class="btn btn-sm btn-primary" href="${esc(safeAlertUrl)}" target="_blank" rel="noopener noreferrer" style="white-space:nowrap;">Open Live Alert &#8599;</a>
         </div>`
       : "";
     openModal({
@@ -580,13 +717,13 @@
       bodyHtml: `
         <div class="toolbar" style="margin-bottom:10px;">
           <div class="toolbar-left">
-            <label class="muted">Simulate Time (PST):</label>
+            <label class="muted">Simulate Time (${esc(tzName)}):</label>
             <input type="datetime-local" id="prev-dt-input" class="input" />
             <button class="btn btn-sm btn-primary" id="prev-apply-btn">Apply</button>
             <button class="btn btn-sm" id="prev-now-btn">Now</button>
           </div>
           <div class="toolbar-right">
-            <a class="btn btn-sm" id="prev-open-tab" href="${esc(urlFor(defaultAt))}" target="_blank">Open Fullscreen &#8599;</a>
+            <a class="btn btn-sm" id="prev-open-tab" href="${esc(urlFor(defaultAt))}" target="_blank" rel="noopener noreferrer">Open Fullscreen &#8599;</a>
           </div>
         </div>
         ${alertBannerHtml}
@@ -601,7 +738,7 @@
           body.querySelector("#prev-open-tab").href = u;
         };
         body.querySelector("#prev-apply-btn").addEventListener("click", () => {
-          apply(dtInp.value ? `${dtInp.value}:00-08:00` : "");
+          apply(dtInp.value ? `${dtInp.value}:00` : "");
         });
         body.querySelector("#prev-now-btn").addEventListener("click", () => {
           dtInp.value = "";
@@ -639,8 +776,8 @@
       bodyHtml: `
         <div class="yd-form-row"><div class="yd-form-label">Display Name</div><div><strong>${esc(u.display_name || u.username)}</strong></div></div>
         <div class="yd-form-row"><div class="yd-form-label">Username</div><div><code>${esc(u.username || "")}</code></div></div>
-        <div class="yd-form-row"><div class="yd-form-label">Role</div><div><span class="pill ${isMIS() ? "pill-orange" : "pill-blue"}">${isMIS() ? "MIS — Full Admin" : "Marketing — Content & Schedules"}</span></div></div>
-        <div class="yd-form-row"><div class="yd-form-label">AD Groups</div><div>${(u.groups || []).map(g => `<span class="tag-chip">${esc(g)}</span>`).join(" ") || "—"}</div></div>
+        <div class="yd-form-row"><div class="yd-form-label">Role</div><div><span class="pill ${isMIS() ? "pill-orange" : "pill-blue"}">${state.authEnabled ? (isMIS() ? "MIS — Full Admin" : "Marketing — Content & Schedules") : "Local Admin"}</span></div></div>
+        ${state.authEnabled ? `<div class="yd-form-row"><div class="yd-form-label">AD Groups</div><div>${(u.groups || []).map(g => `<span class="tag-chip">${esc(g)}</span>`).join(" ") || "—"}</div></div>` : ""}
         <div class="yd-form-row">
           <div class="yd-form-label">Appearance</div>
           <div class="segmented" id="prof-theme-seg">
@@ -668,6 +805,10 @@
     state,
     views: {},
     esc,
+    safeHttpUrl,
+    sanitizeHtml,
+    sanitizeCssDecl,
+    stripHtmlToText,
     fmtBytes,
     fmtDur,
     fmtHMS,
@@ -777,18 +918,24 @@
   // Live 1s countdown ticker for active emergency alert banner
   setInterval(() => {
     if (state.alerts.some(a => a.active)) {
-      renderGlobalAlertBanner();
+      renderGlobalAlertBanner(true);
     }
   }, 1000);
 
-  // 30s background refresh (paused while editing)
+  // 30s background refresh (paused while editing, typing, or browsing menus)
   setInterval(() => {
+    const ae = document.activeElement;
+    const isTyping = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable);
+    const hasOpenMenu = Boolean(document.querySelector(".action-menu-dropdown:not(.hidden), #ws-dropdown:not(.hidden), #user-dropdown:not(.hidden)"));
     if (
       state.user &&
       !state.selectedScreenId &&
       !state.editingMediaId &&
       !state.editingPlaylistId &&
       !state.editingShowId &&
+      !state.scheduleScreenId &&
+      !isTyping &&
+      !hasOpenMenu &&
       document.getElementById("modal-backdrop").classList.contains("hidden")
     ) {
       loadAll().catch(() => {});

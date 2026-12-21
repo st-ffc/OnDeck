@@ -129,7 +129,11 @@
     } finally {
       if (state.selectedScreenId === sc.id) {
         state.screenDeviceInfoLoading = false;
-        if (state.view === "screens") renderScreenDetail(document.getElementById("view-screens"));
+        if (state.view === "screens" && (state.screenTab === "status" || state.screenTab === "advanced" || state.screenTab === "network" || state.screenTab === "display")) {
+          const ae = document.activeElement;
+          const isTyping = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
+          if (!isTyping) renderScreenDetail(document.getElementById("view-screens"));
+        }
       }
     }
   }
@@ -150,8 +154,9 @@
       const res = await fetch(`/api/screens/${encodeURIComponent(sc.id)}/screenshot`, { cache: "no-store" });
       if (res.status === 401) { window.location.href = "/login"; return; }
       if (!res.ok) {
+        const rawErr = await res.text();
         let msg = `HTTP ${res.status}`;
-        try { const j = await res.json(); msg = j.detail || msg; } catch {}
+        try { const j = JSON.parse(rawErr); msg = j.detail || msg; } catch { if (rawErr.trim()) msg = rawErr.trim(); }
         throw new Error(msg);
       }
       const blob = await res.blob();
@@ -322,6 +327,10 @@
     }
 
     const list = filteredScreens();
+    const visibleIds = new Set(list.map(s => s.id));
+    for (const id of Array.from(state.screenSelected)) {
+      if (!visibleIds.has(id)) state.screenSelected.delete(id);
+    }
     const totalPages = Math.max(1, Math.ceil(list.length / state.screenPerPage));
     if (state.screenPage > totalPages) state.screenPage = totalPages;
     const pageList = list.slice((state.screenPage - 1) * state.screenPerPage, state.screenPage * state.screenPerPage);
@@ -469,7 +478,7 @@
 
       <div class="bottom-action-bar">
         <div class="bottom-action-left">
-          ${isMIS() ? `<button type="button" class="btn btn-primary" id="scr-add-btn">Add Screen</button>` : ``}
+          ${isMIS() ? `<button type="button" class="btn btn-primary" id="scr-add-btn">Add Screen</button><button type="button" class="btn" id="scr-reg-btn">Register by IP</button>` : ``}
           <div class="action-menu-wrap">
             <button type="button" class="btn" id="scr-bulk-btn" data-menu-toggle data-menu-dir="up" ${selCount === 0 ? "disabled" : ""}>Actions${selCount ? ` (${selCount})` : ""}</button>
             <div class="action-menu-dropdown align-left open-up hidden">
@@ -500,8 +509,10 @@
 
     wireMenuToggles(el);
     el.querySelector("#scr-search").addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
       state.screenSearch = e.target.value; state.screenPage = 1; renderScreens();
-      const inp = el.querySelector("#scr-search"); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+      const inp = el.querySelector("#scr-search"); inp.focus();
+      if (pos !== null) inp.setSelectionRange(pos, pos);
     });
     el.querySelector("#scr-tag-filter").addEventListener("change", (e) => { state.screenTagFilter = e.target.value; state.screenPage = 1; renderScreens(); });
     el.querySelector("#scr-per-page").addEventListener("change", (e) => { state.screenPerPage = Number(e.target.value); state.screenPage = 1; renderScreens(); });
@@ -529,6 +540,8 @@
     }));
     const addBtn = el.querySelector("#scr-add-btn");
     if (addBtn) addBtn.addEventListener("click", () => openProvisionModal());
+    const regBtn = el.querySelector("#scr-reg-btn");
+    if (regBtn) regBtn.addEventListener("click", () => openRegisterScreenModal());
 
     const masterCb = el.querySelector("#scr-check-all");
     if (masterCb) masterCb.addEventListener("change", () => {
@@ -570,7 +583,15 @@
       if (act === "edit") return openBulkEditScreensModal(ids);
       if (act === "move") return openMoveGroupModal(ids);
       if (act === "push") {
-        for (const sid of ids) { const sc = state.screens.find(x => x.id === sid); if (sc) await pushSingleScreen(sc); }
+        let pushed = 0;
+        for (const sid of ids) {
+          const sc = state.screens.find(x => x.id === sid);
+          if (!sc) continue;
+          try { await api(`/api/screens/${encodeURIComponent(sc.id)}/push`, { method: "POST" }); pushed++; }
+          catch (err) { toast(`${sc.name}: ${err.message}`, "err"); }
+        }
+        toast(`Pushed to ${pushed} screen(s)`, "ok");
+        await loadAll();
         return;
       }
       if (act === "delete") {
@@ -581,9 +602,11 @@
           danger: true,
         });
         if (!ok) return;
-        for (const sid of ids) { await api(`/api/screens/${encodeURIComponent(sid)}`, { method: "DELETE" }); state.screenSelected.delete(sid); }
-        toast(`Deleted ${ids.length} screen(s)`, "ok");
-        await loadAll();
+        try {
+          for (const sid of ids) { await api(`/api/screens/${encodeURIComponent(sid)}`, { method: "DELETE" }); state.screenSelected.delete(sid); }
+          toast(`Deleted ${ids.length} screen(s)`, "ok");
+          await loadAll();
+        } catch (err) { toast(`Delete failed: ${err.message}`, "err"); }
         return;
       }
       const warn = act === "shutdown" ? "Physical power-cycle is required to turn Raspberry Pis back on after shutdown." : "";
@@ -721,7 +744,7 @@
         ` : `<div class="muted" style="margin-bottom:12px;">Hardware, network, orientation, sound, and group settings are managed by MIS.</div>`}
         <div class="yd-form-row">
           <div class="yd-form-label">Timezone</div>
-          <input class="input" value="America/Los_Angeles (PST/PDT)" disabled style="max-width:280px;" />
+          <input class="input" value="${esc((state.health && state.health.timezone) || "Local Time")}" disabled style="max-width:280px;" />
         </div>
         <div class="yd-form-row">
           <div class="yd-form-label">Schedules</div>
@@ -1419,7 +1442,12 @@
           dlBtn.disabled = true; dlBtn.textContent = "Generating…";
           try {
             const res = await fetch("/api/provision/bundle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-            if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).detail || m; } catch {} throw new Error(m); }
+            if (!res.ok) {
+              const rawErr = await res.text();
+              let m = `HTTP ${res.status}`;
+              try { m = JSON.parse(rawErr).detail || m; } catch { if (rawErr.trim()) m = rawErr.trim(); }
+              throw new Error(m);
+            }
             const blob = await res.blob();
             const m = (res.headers.get("content-disposition") || "").match(/filename="?([^"]+)"?/i);
             const fname = m ? m[1] : "OnDeck-Provision.zip";
@@ -1434,8 +1462,47 @@
     });
   }
 
+  function openRegisterScreenModal() {
+    if (!isMIS()) return;
+    openModal({
+      title: "Register Existing Screen by IP",
+      size: "sm",
+      bodyHtml: `
+        <div class="form-field"><label>Screen Name*</label><input class="input" id="rs-name" placeholder="e.g. North Bar TV" /></div>
+        <div class="form-field"><label>IP Address (optional)</label><input class="input" id="rs-ip" placeholder="e.g. 192.0.2.50" /></div>
+        <div class="form-field"><label>Orientation</label><select class="select" id="rs-orient"><option value="landscape">Landscape (1920x1080)</option><option value="portrait">Portrait (1080x1920)</option></select></div>
+        <div class="form-field"><label>Default Layout</label><select class="select" id="rs-show"><option value="">(None / Idle)</option>${state.shows.map(sh => `<option value="${esc(sh.id)}">${esc(sh.name)}</option>`).join("")}</select></div>
+      `,
+      footerHtml: `<button class="btn btn-gray" id="rs-cancel">Cancel</button><button class="btn btn-primary" id="rs-ok">Register Screen</button>`,
+      onMount: (body, ft) => {
+        ft.querySelector("#rs-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#rs-ok").addEventListener("click", async () => {
+          const name = body.querySelector("#rs-name").value.trim();
+          if (!name) return toast("Screen name is required.", "err");
+          const orient = body.querySelector("#rs-orient").value;
+          try {
+            const sc = await api("/api/screens", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name,
+                ip: body.querySelector("#rs-ip").value.trim() || null,
+                orientation: orient,
+                resolution: orient === "portrait" ? "1080x1920" : "1920x1080",
+                default_show_id: body.querySelector("#rs-show").value || null,
+              }),
+            });
+            closeModal(); toast(`Registered "${sc.name}"`, "ok"); await loadAll();
+            navigate("screens", { selectedScreenId: sc.id });
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
   O.views.renderScreens = renderScreens;
   O.openPlayerControlModal = openPlayerControlModal;
   O.openProvisionModal = openProvisionModal;
+  O.openRegisterScreenModal = openRegisterScreenModal;
   O.wireMenuToggles = wireMenuToggles;
 })();

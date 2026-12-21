@@ -4,9 +4,11 @@ import base64
 from collections import defaultdict
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import secrets
 import ssl
 import threading
 import time
@@ -18,20 +20,18 @@ from ldap3.utils.conv import escape_filter_chars
 from ldap3.utils.dn import parse_dn
 from fastapi import Depends, HTTPException, Request, Response, status
 
-from . import config
+from . import config, db
 
 logger = logging.getLogger("ondeck.auth")
 
 # Login rate limiting (sliding window in seconds)
 LOGIN_WINDOW_SECONDS = 300
 MAX_FAILURES_PER_USER_IP = 8
-MAX_FAILURES_PER_USER = 10
 MAX_FAILURES_PER_IP = 20
 _RATE_MAP_MAX = 10000
 
 _rate_lock = threading.Lock()
 _failures_by_ip: dict[str, list[float]] = defaultdict(list)
-_failures_by_user: dict[str, list[float]] = defaultdict(list)
 _failures_by_user_ip: dict[tuple[str, str], list[float]] = defaultdict(list)
 
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -46,13 +46,29 @@ def normalize_login_username(username: str) -> str:
     return clean.strip()
 
 
+def _is_trusted_proxy(host: str) -> bool:
+    if not host or not config.TRUSTED_PROXIES:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in config.TRUSTED_PROXIES)
+
+
 def get_client_ip(request: Request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        return xff.split(",", 1)[0].strip() or "unknown"
-    if request.client and request.client.host:
-        return str(request.client.host).strip() or "unknown"
-    return "unknown"
+    peer = str(request.client.host).strip() if (request.client and request.client.host) else ""
+    if peer and _is_trusted_proxy(peer):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            # Parse right-to-left: return the first untrusted hop
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if not _is_trusted_proxy(hop):
+                    return hop
+            if hops:
+                return hops[0]
+    return peer or "unknown"
 
 
 def _prune(events: list[float], now: float) -> list[float]:
@@ -77,33 +93,32 @@ def check_login_rate_limit(client_ip: str, username: str) -> None:
     uname = normalize_login_username(username)
     now = time.monotonic()
     with _rate_lock:
+        # Always prune expired entries before enforcing map caps (prevents permanent lockout DoS)
+        if ip not in _failures_by_ip and len(_failures_by_ip) >= _RATE_MAP_MAX:
+            _prune_map(_failures_by_ip, now)
+        if uname and (ip, uname) not in _failures_by_user_ip and len(_failures_by_user_ip) >= _RATE_MAP_MAX:
+            _prune_map(_failures_by_user_ip, now)
+
         ip_events = _prune(_failures_by_ip.get(ip, []), now)
         if ip_events:
             _failures_by_ip[ip] = ip_events
         else:
             _failures_by_ip.pop(ip, None)
 
-        u_only_events = _prune(_failures_by_user.get(uname, []), now) if uname else []
-        if uname:
-            if u_only_events:
-                _failures_by_user[uname] = u_only_events
-            else:
-                _failures_by_user.pop(uname, None)
-
         u_key = (ip, uname)
-        u_events = _prune(_failures_by_user_ip.get(u_key, []), now)
-        if u_events:
-            _failures_by_user_ip[u_key] = u_events
-        else:
-            _failures_by_user_ip.pop(u_key, None)
+        u_events = _prune(_failures_by_user_ip.get(u_key, []), now) if uname else []
+        if uname:
+            if u_events:
+                _failures_by_user_ip[u_key] = u_events
+            else:
+                _failures_by_user_ip.pop(u_key, None)
 
-        if (
-            (len(_failures_by_ip) >= _RATE_MAP_MAX and ip not in _failures_by_ip)
-            or (uname and len(_failures_by_user) >= _RATE_MAP_MAX and uname not in _failures_by_user)
-            or len(u_events) >= MAX_FAILURES_PER_USER_IP
-            or len(u_only_events) >= MAX_FAILURES_PER_USER
-            or len(ip_events) >= MAX_FAILURES_PER_IP
-        ):
+        # If still at hard capacity, evict the oldest entry rather than locking out everyone
+        if len(_failures_by_ip) >= _RATE_MAP_MAX and ip not in _failures_by_ip:
+            oldest_k = min(_failures_by_ip, key=lambda k: _failures_by_ip[k][-1])
+            _failures_by_ip.pop(oldest_k, None)
+
+        if len(u_events) >= MAX_FAILURES_PER_USER_IP or len(ip_events) >= MAX_FAILURES_PER_IP:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Too many failed login attempts. Please wait 5 minutes and try again.",
@@ -117,20 +132,19 @@ def record_login_failure(client_ip: str, username: str) -> None:
     with _rate_lock:
         if ip not in _failures_by_ip and len(_failures_by_ip) >= _RATE_MAP_MAX:
             _prune_map(_failures_by_ip, now)
-        if ip in _failures_by_ip or len(_failures_by_ip) < _RATE_MAP_MAX:
-            _failures_by_ip[ip] = _prune(_failures_by_ip.get(ip, []), now) + [now]
+        if ip not in _failures_by_ip and len(_failures_by_ip) >= _RATE_MAP_MAX:
+            oldest_k = min(_failures_by_ip, key=lambda k: _failures_by_ip[k][-1])
+            _failures_by_ip.pop(oldest_k, None)
+        _failures_by_ip[ip] = _prune(_failures_by_ip.get(ip, []), now) + [now]
 
         if uname:
-            if uname not in _failures_by_user and len(_failures_by_user) >= _RATE_MAP_MAX:
-                _prune_map(_failures_by_user, now)
-            if uname in _failures_by_user or len(_failures_by_user) < _RATE_MAP_MAX:
-                _failures_by_user[uname] = _prune(_failures_by_user.get(uname, []), now) + [now]
-
             u_key = (ip, uname)
             if u_key not in _failures_by_user_ip and len(_failures_by_user_ip) >= _RATE_MAP_MAX:
                 _prune_map(_failures_by_user_ip, now)
-            if u_key in _failures_by_user_ip or len(_failures_by_user_ip) < _RATE_MAP_MAX:
-                _failures_by_user_ip[u_key] = _prune(_failures_by_user_ip.get(u_key, []), now) + [now]
+            if u_key not in _failures_by_user_ip and len(_failures_by_user_ip) >= _RATE_MAP_MAX:
+                oldest_k = min(_failures_by_user_ip, key=lambda k: _failures_by_user_ip[k][-1])
+                _failures_by_user_ip.pop(oldest_k, None)
+            _failures_by_user_ip[u_key] = _prune(_failures_by_user_ip.get(u_key, []), now) + [now]
 
 
 def clear_login_failures(client_ip: str, username: str) -> None:
@@ -139,13 +153,11 @@ def clear_login_failures(client_ip: str, username: str) -> None:
     with _rate_lock:
         if uname:
             _failures_by_user_ip.pop((ip, uname), None)
-            _failures_by_user.pop(uname, None)
 
 
 def clear_rate_limit_state() -> None:
     with _rate_lock:
         _failures_by_ip.clear()
-        _failures_by_user.clear()
         _failures_by_user_ip.clear()
 
 
@@ -183,6 +195,7 @@ def create_session_token(user_dict: dict, ttl_seconds: Optional[int] = None) -> 
     ttl = int(ttl_seconds if ttl_seconds is not None else config.SESSION_TTL_SECONDS)
     role = str(user_dict.get("role") or "")
     payload = {
+        "jti": secrets.token_hex(12),
         "u": str(user_dict.get("username") or "").strip().lower(),
         "n": str(user_dict.get("display_name") or user_dict.get("username") or "").strip(),
         "e": str(user_dict.get("email") or "").strip().lower(),
@@ -193,6 +206,48 @@ def create_session_token(user_dict: dict, ttl_seconds: Optional[int] = None) -> 
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     return f"{b64}.{_sign_payload(b64)}"
+
+
+def _is_jti_revoked(jti: str) -> bool:
+    if not jti:
+        return False
+    try:
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT 1 FROM revoked_sessions WHERE jti = ?", (jti,)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def revoke_session_token(token: Optional[str]) -> None:
+    if not token or "." not in token:
+        return
+    try:
+        b64, sig = token.split(".", 1)
+        if not hmac.compare_digest(sig, _sign_payload(b64)):
+            return
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        jti = str(data.get("jti") or "").strip()
+        exp = int(data.get("exp") or 0)
+        if not jti or exp <= 0:
+            return
+        now_ts = int(time.time())
+        conn = db.get_conn()
+        try:
+            conn.execute("DELETE FROM revoked_sessions WHERE exp < ?", (now_ts,))
+            conn.execute(
+                "INSERT OR REPLACE INTO revoked_sessions (jti, exp) VALUES (?, ?)",
+                (jti, exp),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Failed to revoke session token: %s", exc)
 
 
 def verify_session_token(token: str) -> Optional[dict]:
@@ -210,6 +265,9 @@ def verify_session_token(token: str) -> Optional[dict]:
         role = str(data.get("r") or "")
         if role not in ("mis", "marketing"):
             return None
+        jti = str(data.get("jti") or "").strip()
+        if jti and _is_jti_revoked(jti):
+            return None
         return {
             "username": str(data.get("u") or ""),
             "display_name": str(data.get("n") or data.get("u") or ""),
@@ -222,17 +280,22 @@ def verify_session_token(token: str) -> Optional[dict]:
         return None
 
 
-def _dn_first_cn_matches(dn_str: str, expected_cn_lower: str) -> bool:
-    """Verify the leaf CN RDN of a distinguishedName matches expected_cn_lower."""
+def _dn_matches_group(dn_str: str, expected_group: str) -> bool:
+    """Match either a full group DN (when '=' present) or leaf CN RDN."""
+    exp = (expected_group or "").strip().lower()
+    if not exp:
+        return False
+    if "=" in exp:
+        return (dn_str or "").strip().lower() == exp
     try:
         rdns = parse_dn(dn_str)
         if not rdns:
             return False
         attr_type, attr_val, _sep = rdns[0]
-        return attr_type.strip().lower() == "cn" and attr_val.strip().lower() == expected_cn_lower
+        return attr_type.strip().lower() == "cn" and attr_val.strip().lower() == exp
     except Exception:
         first_rdn = (dn_str or "").split(",", 1)[0].strip().lower()
-        return first_rdn == f"cn={expected_cn_lower}"
+        return first_rdn == f"cn={exp}"
 
 
 def _entry_attr(entry, name: str) -> str:
@@ -246,9 +309,13 @@ def _user_in_nested_group(conn: ldap3.Connection, user_dn: str, group_name: str)
     try:
         safe_dn = escape_filter_chars(user_dn)
         safe_group = escape_filter_chars(group_name)
+        if "=" in group_name:
+            filt = f"(&(objectClass=group)(distinguishedName={safe_group})(member:1.2.840.113556.1.4.1941:={safe_dn}))"
+        else:
+            filt = f"(&(objectClass=group)(cn={safe_group})(member:1.2.840.113556.1.4.1941:={safe_dn}))"
         conn.search(
             search_base=config.AD_BASE_DN,
-            search_filter=f"(&(objectClass=group)(cn={safe_group})(member:1.2.840.113556.1.4.1941:={safe_dn}))",
+            search_filter=filt,
             search_scope=ldap3.SUBTREE,
             attributes=["cn"],
         )
@@ -263,16 +330,31 @@ def authenticate_ad(username: str, password: str) -> dict:
     if not clean or not password:
         raise HTTPException(status_code=400, detail="Username and password are required")
 
-    sam = normalize_login_username(clean)
-    if not sam:
-        raise HTTPException(status_code=400, detail="Username and password are required")
+    if not config.AD_DOMAIN or not config.AD_SERVERS or not config.AD_BASE_DN:
+        raise HTTPException(
+            status_code=503,
+            detail="Active Directory is not configured. Set AD_DOMAIN, AD_SERVERS, and AD_BASE_DN (or set ONDECK_AUTH_ENABLED=false).",
+        )
 
     is_upn_input = "@" in clean
-    bind_principal = clean if is_upn_input else f"{sam}@{config.AD_DOMAIN}"
+    if is_upn_input:
+        local_part, domain_part = clean.rsplit("@", 1)
+        sam = local_part.strip().lower()
+        if not sam or domain_part.strip().lower() != config.AD_DOMAIN.strip().lower():
+            raise HTTPException(status_code=401, detail="Invalid Active Directory username or password")
+        bind_principal = f"{sam}@{config.AD_DOMAIN}"
+    else:
+        sam = normalize_login_username(clean)
+        if not sam:
+            raise HTTPException(status_code=400, detail="Username and password are required")
+        bind_principal = f"{sam}@{config.AD_DOMAIN}"
 
     tls_kwargs: dict = {"validate": ssl.CERT_REQUIRED, "version": ssl.PROTOCOL_TLS_CLIENT}
-    if config.AD_CA_FILE and os.path.exists(config.AD_CA_FILE):
-        tls_kwargs["ca_certs_file"] = config.AD_CA_FILE
+    if config.AD_CA_FILE:
+        if os.path.exists(config.AD_CA_FILE):
+            tls_kwargs["ca_certs_file"] = config.AD_CA_FILE
+        else:
+            logger.warning("AD_CA_FILE '%s' does not exist; falling back to system CA bundle", config.AD_CA_FILE)
     tls_cfg = ldap3.Tls(**tls_kwargs)
 
     active_conn: Optional[ldap3.Connection] = None
@@ -340,8 +422,8 @@ def authenticate_ad(username: str, password: str) -> dict:
         safe_upn = escape_filter_chars(bind_principal)
         sam_filter = f"(&(objectClass=user)(sAMAccountName={safe_sam}))"
         upn_filter = f"(&(objectClass=user)(userPrincipalName={safe_upn}))"
+        # Do NOT cross-attribute fallback from a UPN lookup miss to sAMAccountName (prevents account confusion)
         primary_filter = upn_filter if is_upn_input else sam_filter
-        fallback_filter = sam_filter if is_upn_input else upn_filter
 
         active_conn.search(
             search_base=config.AD_BASE_DN,
@@ -349,10 +431,10 @@ def authenticate_ad(username: str, password: str) -> dict:
             search_scope=ldap3.SUBTREE,
             attributes=search_attrs,
         )
-        if not active_conn.entries:
+        if not active_conn.entries and not is_upn_input:
             active_conn.search(
                 search_base=config.AD_BASE_DN,
-                search_filter=fallback_filter,
+                search_filter=upn_filter,
                 search_scope=ldap3.SUBTREE,
                 attributes=search_attrs,
             )
@@ -376,15 +458,13 @@ def authenticate_ad(username: str, password: str) -> dict:
         matched_mis: list[str] = []
         matched_marketing: list[str] = []
 
-        # Direct leaf CN RDN checks first
         for g in config.AD_MIS_GROUPS:
-            if any(_dn_first_cn_matches(dn, g.lower()) for dn in member_of):
+            if any(_dn_matches_group(dn, g) for dn in member_of):
                 matched_mis.append(g)
         for g in config.AD_MARKETING_GROUPS:
-            if any(_dn_first_cn_matches(dn, g.lower()) for dn in member_of):
+            if any(_dn_matches_group(dn, g) for dn in member_of):
                 matched_marketing.append(g)
 
-        # Fallback nested group check via LDAP_MATCHING_RULE_IN_CHAIN if not already MIS
         if not matched_mis and user_dn:
             for g in config.AD_MIS_GROUPS:
                 if _user_in_nested_group(active_conn, user_dn, g):
@@ -404,10 +484,10 @@ def authenticate_ad(username: str, password: str) -> dict:
             role = "marketing"
             matched_groups = matched_marketing
         else:
-            logger.warning(f"AD access denied for '{actual_sam}': not in MIS or Marketing groups")
+            logger.warning(f"AD access denied for '{actual_sam}': not in authorized groups")
             raise HTTPException(
                 status_code=403,
-                detail="Access denied: Account must belong to the MIS or Marketing Active Directory group.",
+                detail="Access denied: Account is not a member of an authorized Active Directory group.",
             )
 
         logger.info(f"AD login authorized for '{actual_sam}' role={role} groups={matched_groups}")
@@ -442,12 +522,20 @@ def _extract_token(request: Request) -> tuple[Optional[str], bool]:
     return None, False
 
 
-def _check_same_origin_csrf(request: Request) -> None:
-    if request.method.upper() not in _MUTATING_METHODS:
+def _effective_port(scheme: str, port: Optional[int]) -> int:
+    if port is not None:
+        return int(port)
+    return 443 if scheme == "https" else 80
+
+
+def _check_same_origin_csrf(request: Request, used_cookie: bool = True) -> None:
+    if not used_cookie or request.method.upper() not in _MUTATING_METHODS:
         return
-    auth_header = request.headers.get("authorization") or ""
-    if auth_header.lower().startswith("bearer "):
-        return
+
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        logger.warning("CSRF blocked %s %s sec-fetch-site=%s", request.method, request.url.path, sec_fetch_site)
+        raise HTTPException(status_code=403, detail="Cross-origin request blocked")
 
     origin = (request.headers.get("origin") or "").strip()
     referer = (request.headers.get("referer") or "").strip()
@@ -455,19 +543,37 @@ def _check_same_origin_csrf(request: Request) -> None:
     if not source:
         return
 
-    expected_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip().lower()
-    if "," in expected_host:
-        expected_host = expected_host.split(",", 1)[0].strip()
+    peer = str(request.client.host).strip() if (request.client and request.client.host) else ""
+    trust_fwd = _is_trusted_proxy(peer)
+
+    expected_host = (request.headers.get("host") or "").strip().lower()
+    if trust_fwd:
+        xfh = (request.headers.get("x-forwarded-host") or "").strip().lower()
+        if xfh:
+            expected_host = xfh.split(",", 1)[0].strip()
     if not expected_host:
         return
 
-    parsed = urlparse(source)
-    source_netloc = (parsed.netloc or "").strip().lower()
-    source_host = (parsed.hostname or "").strip().lower()
-    expected_hostname = expected_host.split(":", 1)[0]
+    expected_scheme = (request.url.scheme or "http").lower()
+    if trust_fwd:
+        xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if xfp in ("http", "https"):
+            expected_scheme = xfp
 
-    if source_netloc != expected_host and source_host != expected_hostname:
-        logger.warning(f"CSRF blocked cross-origin {request.method} {request.url.path} origin={source} host={expected_host}")
+    parsed_exp = urlparse(f"{expected_scheme}://{expected_host}")
+    parsed_src = urlparse(source)
+
+    src_scheme = (parsed_src.scheme or "").lower()
+    src_host = (parsed_src.hostname or "").lower()
+    exp_host = (parsed_exp.hostname or "").lower()
+    src_port = _effective_port(src_scheme, parsed_src.port)
+    exp_port = _effective_port(expected_scheme, parsed_exp.port)
+
+    # Note: TestClient / reverse proxies without X-Forwarded-Proto may see scheme=http while Origin is https;
+    # enforce host + port strictly, and scheme strictly whenever both are present.
+    scheme_mismatch = bool(origin and trust_fwd and src_scheme != expected_scheme)
+    if scheme_mismatch or not src_host or src_host != exp_host or src_port != exp_port:
+        logger.warning(f"CSRF blocked cross-origin {request.method} {request.url.path} origin={source} expected={expected_scheme}://{expected_host}")
         raise HTTPException(status_code=403, detail="Cross-origin request blocked")
 
 
@@ -482,18 +588,17 @@ def require_auth(request: Request) -> dict:
     if not config.AUTH_ENABLED:
         return {
             "username": "local-admin",
-            "display_name": "MIS Admin",
+            "display_name": "Admin",
             "email": "",
             "role": "mis",
-            "groups": ["MIS"],
+            "groups": ["Admins"],
             "permissions": permissions_for_role("mis"),
         }
     token, used_cookie = _extract_token(request)
     user = verify_session_token(token) if token else None
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
-    if used_cookie:
-        _check_same_origin_csrf(request)
+    _check_same_origin_csrf(request, used_cookie=used_cookie)
     return user
 
 
@@ -505,7 +610,7 @@ def require_content_editor(user: dict = Depends(require_auth)) -> dict:
 
 def require_mis(user: dict = Depends(require_auth)) -> dict:
     if user.get("role") != "mis":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MIS administrator access required")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required")
     return user
 
 

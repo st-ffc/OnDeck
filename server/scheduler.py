@@ -1,11 +1,13 @@
 """Schedule, dayparting, media validity, and emergency alert resolution engine."""
 
+import hashlib
+import json
 import sqlite3
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from . import config, db
+from . import config, db, sanitize
 
 TZ = ZoneInfo(config.TIMEZONE)
 
@@ -31,12 +33,19 @@ def parse_dt(val: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _parse_hhmm(val: str) -> time:
-    parts = [int(p) for p in val.strip().split(":")]
-    h = parts[0]
-    m = parts[1] if len(parts) > 1 else 0
-    s = parts[2] if len(parts) > 2 else 0
-    return time(hour=h, minute=m, second=s)
+def _parse_hhmm(val: str) -> Optional[time]:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        parts = [int(p) for p in val.strip().split(":")]
+        h = parts[0]
+        m = parts[1] if len(parts) > 1 else 0
+        s = parts[2] if len(parts) > 2 else 0
+        if h == 24 and m == 0 and s == 0:
+            return time(hour=23, minute=59, second=59)
+        return time(hour=h, minute=m, second=s)
+    except (ValueError, IndexError):
+        return None
 
 
 def is_media_active(media_obj: Dict[str, Any], local_now: datetime) -> bool:
@@ -52,23 +61,26 @@ def is_media_active(media_obj: Dict[str, Any], local_now: datetime) -> bool:
     if not slots:
         return True
 
-    # Yodeck days_of_week is a 7-char bitstring starting Monday=0..Sunday=6.
-    weekday_idx = local_now.weekday()
+    # days_of_week is a 7-char bitstring starting Monday=0..Sunday=6.
+    today = local_now.weekday()
+    yesterday = (today - 1) % 7
     cur_t = local_now.time()
     for slot in slots:
         if not isinstance(slot, dict):
             continue
         dow = str(slot.get("days_of_week") or "1111111")
-        if len(dow) >= 7 and dow[weekday_idx] != "1":
-            continue
         st = _parse_hhmm(slot.get("start") or "00:00:00")
         en = _parse_hhmm(slot.get("end") or "23:59:59")
+        if st is None or en is None:
+            continue
+        today_ok = len(dow) < 7 or dow[today] == "1"
+        yest_ok = len(dow) < 7 or dow[yesterday] == "1"
         if st <= en:
-            if st <= cur_t <= en:
+            if today_ok and st <= cur_t <= en:
                 return True
         else:
-            # Overnight wrap window
-            if cur_t >= st or cur_t <= en:
+            # Overnight wrap window: started today >= st, or started yesterday and still <= en
+            if (today_ok and cur_t >= st) or (yest_ok and cur_t <= en):
                 return True
     return False
 
@@ -95,15 +107,24 @@ def get_active_alerts(conn: sqlite3.Connection, now_dt: datetime) -> List[Dict[s
     return active
 
 
-def alert_targets_screen(conn: sqlite3.Connection, alert: Dict[str, Any], screen: Dict[str, Any]) -> bool:
+def alert_targets_screen(
+    conn: sqlite3.Connection,
+    alert: Dict[str, Any],
+    screen: Dict[str, Any],
+    group_members: Optional[Dict[int, set]] = None,
+) -> bool:
     sid = str(screen["id"])
     ysid = str(screen["yodeck_screen_id"]) if screen.get("yodeck_screen_id") is not None else None
     target_ids = {str(x) for x in (alert.get("target_screen_ids") or [])}
     if sid in target_ids or (ysid and ysid in target_ids):
         return True
-    gid = alert.get("active_group_id") or alert.get("target_group_id")
+    gid = alert.get("active_group_id") if alert.get("active_group_id") is not None else alert.get("target_group_id")
     if gid is not None:
-        members = {str(x) for x in db.get_group_screen_ids(conn, int(gid))}
+        gid_int = int(gid)
+        if group_members is not None and gid_int in group_members:
+            members = group_members[gid_int]
+        else:
+            members = {str(x) for x in db.get_group_screen_ids(conn, gid_int)}
         if sid in members or (ysid and ysid in members):
             return True
     return False
@@ -124,31 +145,49 @@ def _rule_matches_now(rule: Dict[str, Any], local_now: datetime) -> bool:
             return False
         return True
     if rtype == "weekly":
-        days = rule.get("days_of_week") or []
-        if local_now.weekday() not in days:
-            return False
+        days = set(rule.get("days_of_week") or [])
         st = _parse_hhmm(rule.get("start_time") or "00:00")
         en = _parse_hhmm(rule.get("end_time") or "23:59")
+        if st is None or en is None:
+            return False
         cur_t = local_now.time()
+        today = local_now.weekday()
+        yesterday = (today - 1) % 7
         if st <= en:
-            return st <= cur_t < en
-        return cur_t >= st or cur_t < en
+            return today in days and st <= cur_t < en
+        return (today in days and cur_t >= st) or (yesterday in days and cur_t < en)
     return False
+
+
+def _compute_manifest_version(manifest: Dict[str, Any]) -> str:
+    stable = {
+        "mode": manifest.get("mode"),
+        "alert": manifest.get("alert"),
+        "show": manifest.get("show"),
+        "regions": manifest.get("regions"),
+    }
+    raw = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def resolve_screen_state(
     conn: sqlite3.Connection,
     screen_ref: str,
     now: Optional[datetime] = None,
+    preloaded: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Resolve the exact playback manifest for a screen at `now` (America/Los_Angeles).
+    Resolve the exact playback manifest for a screen at `now` (configured timezone).
     Precedence:
       1. Active non-expired emergency alert targeting this screen or its group
       2. Highest-priority active schedule rule (`once` beats `weekly` at equal priority)
       3. Screen `default_show_id`
     """
-    screen = db.find_screen(conn, screen_ref)
+    screen = None
+    if preloaded and isinstance(screen_ref, str) and screen_ref in preloaded.get("screens_by_id", {}):
+        screen = preloaded["screens_by_id"][screen_ref]
+    if not screen:
+        screen = db.find_screen(conn, screen_ref)
     if not screen:
         return None
 
@@ -156,12 +195,12 @@ def resolve_screen_state(
     if now and now.tzinfo is None:
         local_now = now.replace(tzinfo=TZ)
 
-    base = {
+    base: Dict[str, Any] = {
         "screen": {
             "id": screen["id"],
             "yodeck_screen_id": screen["yodeck_screen_id"],
             "name": screen["name"],
-            "ip": screen["ip"],
+            "ip": screen["ip"] or screen.get("reported_ip"),
             "resolution": screen["resolution"],
             "orientation": screen["orientation"],
             "player_mode": screen["player_mode"],
@@ -172,9 +211,10 @@ def resolve_screen_state(
     }
 
     # 1. Check emergency alerts
-    alerts = get_active_alerts(conn, local_now)
+    alerts = preloaded["alerts"] if (preloaded and "alerts" in preloaded) else get_active_alerts(conn, local_now)
+    group_members = preloaded.get("group_members") if preloaded else None
     for alert in sorted(alerts, key=lambda a: a.get("start_time") or "", reverse=True):
-        if alert_targets_screen(conn, alert, screen):
+        if alert_targets_screen(conn, alert, screen, group_members=group_members):
             overrides = alert.get("screen_url_overrides") or {}
             sid = str(screen["id"])
             ysid = str(screen["yodeck_screen_id"]) if screen.get("yodeck_screen_id") is not None else ""
@@ -207,14 +247,20 @@ def resolve_screen_state(
                 }],
                 "assets": [],
             })
+            base["manifest_version"] = _compute_manifest_version(base)
             return base
 
     # 2. Check schedule rules
-    rule_rows = conn.execute(
-        "SELECT * FROM schedule_rules WHERE screen_id = ? AND enabled = 1",
-        (screen["id"],),
-    ).fetchall()
-    matching_rules = [db.row_to_schedule(r) for r in rule_rows if _rule_matches_now(db.row_to_schedule(r), local_now)]
+    if preloaded and "rules_by_screen" in preloaded:
+        rules_for_screen = preloaded["rules_by_screen"].get(screen["id"], [])
+    else:
+        rule_rows = conn.execute(
+            "SELECT * FROM schedule_rules WHERE screen_id = ? AND enabled = 1",
+            (screen["id"],),
+        ).fetchall()
+        rules_for_screen = [db.row_to_schedule(r) for r in rule_rows]
+
+    matching_rules = [r for r in rules_for_screen if _rule_matches_now(r, local_now)]
     active_rule = None
     if matching_rules:
         matching_rules.sort(key=lambda r: (r["priority"], 1 if r["rule_type"] == "once" else 0, r["id"]), reverse=True)
@@ -232,23 +278,49 @@ def resolve_screen_state(
             "regions": [],
             "assets": [],
         })
+        base["manifest_version"] = _compute_manifest_version(base)
         return base
 
-    show_row = conn.execute("SELECT * FROM shows WHERE id = ?", (show_id,)).fetchone()
-    if not show_row:
+    if preloaded and "shows" in preloaded:
+        show = preloaded["shows"].get(show_id)
+    else:
+        show_row = conn.execute("SELECT * FROM shows WHERE id = ?", (show_id,)).fetchone()
+        show = db.row_to_show(show_row) if show_row else None
+
+    if not show:
         base.update({"mode": "idle", "alert": None, "active_rule": active_rule, "show": None, "regions": [], "assets": []})
+        base["manifest_version"] = _compute_manifest_version(base)
         return base
 
-    show = db.row_to_show(show_row)
-    all_media = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
-    all_playlists = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+    all_media = preloaded["media"] if (preloaded and "media" in preloaded) else {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+    all_playlists = preloaded["playlists"] if (preloaded and "playlists" in preloaded) else {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
 
     resolved_regions = []
     assets_by_id = {}
 
     for reg in show["regions"]:
-        if reg.get("kind") == "html":
-            resolved_regions.append(dict(reg))
+        kind = reg.get("kind")
+        if kind == "html":
+            resolved_regions.append(sanitize.sanitize_region(reg))
+            continue
+
+        if kind == "url":
+            try:
+                safe_url = sanitize.validate_http_url(reg.get("url"), allow_empty=False)
+            except ValueError:
+                continue
+            resolved_regions.append({
+                "kind": "url",
+                "url": safe_url,
+                "left": reg.get("left", 0),
+                "top": reg.get("top", 0),
+                "width": reg.get("width", 0),
+                "height": reg.get("height", 0),
+                "zindex": reg.get("zindex", 0),
+                "transparent": bool(reg.get("transparent", False)),
+                "opacity": reg.get("opacity", 1),
+                "fit": reg.get("fit", "fit"),
+            })
             continue
 
         pl_id = reg.get("playlist_id")
@@ -298,6 +370,7 @@ def resolve_screen_state(
             "height": reg.get("height", 0),
             "zindex": reg.get("zindex", 0),
             "transparent": reg.get("transparent", False),
+            "opacity": reg.get("opacity", 1),
             "fit": reg.get("fit", "fit"),
             "mute": reg.get("mute", False),
             "gapless": reg.get("gapless", True),
@@ -326,4 +399,5 @@ def resolve_screen_state(
         "regions": resolved_regions,
         "assets": list(assets_by_id.values()),
     })
+    base["manifest_version"] = _compute_manifest_version(base)
     return base

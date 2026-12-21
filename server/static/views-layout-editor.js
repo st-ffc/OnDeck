@@ -1,6 +1,6 @@
 (() => {
   const O = window.OnDeck;
-  const { state, esc, toast, api, openModal, loadAll, navigate } = O;
+  const { state, esc, safeHttpUrl, sanitizeHtml, sanitizeCssDecl, toast, api, openModal, confirmModal, loadAll, navigate } = O;
 
   const FONTS = [
     "Georgia", "Arial", "Helvetica", "Verdana", "Times New Roman",
@@ -61,6 +61,10 @@
   let lastRegionClickTs = 0;
   let savedSelectionRange = null;
   let savedSelectionHostId = null;
+  let initialDraftJson = "";
+  let pendingTempMedia = [];       // [{ tempId, media }] created only on Save
+  let resizeTimer = null;
+  let textSnapDone = false;
 
   // -------------------------------------------------------------------------
   // CSS, Color & HTML Helpers
@@ -81,7 +85,7 @@
   function serializeInlineCss(obj) {
     const keys = Object.keys(obj).filter(k => obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== "");
     if (!keys.length) return "";
-    return keys.map(k => `${k}: ${String(obj[k]).trim()}`).join("; ") + ";";
+    return sanitizeCssDecl(keys.map(k => `${k}: ${String(obj[k]).trim()}`).join("; "));
   }
 
   function parsePx(val, fallback) {
@@ -120,34 +124,14 @@
   }
 
   function sanitizeRichHtml(raw) {
-    const tpl = document.createElement("template");
-    tpl.innerHTML = String(raw || "");
-    tpl.content.querySelectorAll("script, iframe, object, embed, style, meta, link, title").forEach(n => n.remove());
-    tpl.content.querySelectorAll("*").forEach(el => {
-      Array.from(el.attributes).forEach(attr => {
-        const n = attr.name.toLowerCase();
-        if (n.startsWith("on") || n === "border" || n === "cellpadding" || n === "cellspacing" || n === "width" || n === "height") {
-          el.removeAttribute(attr.name);
-        } else if (n === "class" && /^xl\d+/i.test(attr.value.trim())) {
-          el.removeAttribute("class");
-        } else if (n === "style") {
-          const cleaned = attr.value
-            .replace(/(width|height|mso-[^:;]+)\s*:[^;]+;?/gi, "")
-            .trim();
-          if (cleaned) el.setAttribute("style", cleaned);
-          else el.removeAttribute("style");
-        }
-      });
-    });
-    return tpl.innerHTML;
+    return sanitizeHtml(String(raw || ""));
   }
 
   function unwrapLegacyTableHtml(html) {
     const s = String(html || "").trim();
-    if (!/<table/i.test(s)) return s;
-    const tpl = document.createElement("template");
-    tpl.innerHTML = s;
-    const tables = tpl.content.querySelectorAll("table");
+    if (!/<table/i.test(s)) return sanitizeRichHtml(s);
+    const doc = new DOMParser().parseFromString(`<body>${sanitizeRichHtml(s)}</body>`, "text/html");
+    const tables = doc.body.querySelectorAll("table");
     if (tables.length === 1) {
       const cells = tables[0].querySelectorAll("td, th");
       if (cells.length >= 1) {
@@ -157,13 +141,11 @@
         return parts.join("<br>");
       }
     }
-    return sanitizeRichHtml(s).replace(/\s*\n\s*/g, " ");
+    return sanitizeRichHtml(doc.body.innerHTML).replace(/\s*\n\s*/g, " ");
   }
 
   function stripHtmlToText(html) {
-    const d = document.createElement("div");
-    d.innerHTML = String(html || "");
-    return (d.textContent || "").replace(/\s+/g, " ").trim();
+    return O.stripHtmlToText(html).replace(/\s+/g, " ").trim();
   }
 
   function isShapeRegion(r) {
@@ -240,7 +222,8 @@
     targetEl.style.fontStyle = css["font-style"] || "normal";
     targetEl.style.textDecoration = css["text-decoration"] || "none";
     targetEl.style.color = css["color"] || "#ffffff";
-    targetEl.style.backgroundColor = r.transparent ? "transparent" : (css["background-color"] || "transparent");
+    const bgVal = (css["background-color"] || "transparent").trim().toLowerCase();
+    targetEl.style.backgroundColor = (r.transparent || bgVal === "transparent") ? "transparent" : (css["background-color"] || "transparent");
     targetEl.style.lineHeight = css["line-height"] || "120%";
     targetEl.style.letterSpacing = css["letter-spacing"] || "0px";
     targetEl.style.textAlign = css["text-align"] || "center";
@@ -272,7 +255,11 @@
   // Selection tracking helpers (preserve partial text selection across popovers/toolbars)
   function captureEditorSelection() {
     const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      savedSelectionRange = null;
+      savedSelectionHostId = null;
+      return false;
+    }
     const range = sel.getRangeAt(0);
     const node = range.commonAncestorContainer;
     const elNode = node.nodeType === 1 ? node : node.parentElement;
@@ -364,12 +351,13 @@
         const th = pl && pl.items.find(it => it.thumb_url);
         inner = th ? `<img src="${esc(th.thumb_url)}" style="width:100%;height:100%;object-fit:${r.fit === "crop" ? "cover" : (r.fit === "stretch" ? "fill" : "contain")};display:block;" />` : `<div style="color:#94a3b8;font-size:12px;padding:8px;">${esc(pl ? pl.name : "")}</div>`;
       } else if (r.kind === "url") {
-        inner = `<iframe src="${esc(r.url || "")}" style="width:100%;height:100%;border:0;background:#fff;"></iframe>`;
+        const su = safeHttpUrl(r.url || "");
+        inner = su ? `<iframe src="${esc(su)}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;background:#fff;"></iframe>` : `<div style="color:#f87171;font-size:12px;padding:8px;">Invalid URL</div>`;
       } else if (r.kind === "html") {
         const tmp = document.createElement("div");
         tmp.className = "canvas-region-html";
         applyNativeCss(tmp, r, sc);
-        tmp.innerHTML = r.html || "";
+        tmp.innerHTML = sanitizeRichHtml(r.html || "");
         inner = tmp.outerHTML;
       }
       return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;z-index:${r.zindex || 0};opacity:${op};overflow:hidden;">${inner}</div>`;
@@ -391,6 +379,9 @@
       if (!src) { state.editingShowId = null; O.views.renderLayouts && O.views.renderLayouts(); return; }
       state.showDraft = JSON.parse(JSON.stringify(src));
       if (!state.showDraft.background_color) state.showDraft.background_color = "#000000";
+      initialDraftJson = JSON.stringify(state.showDraft);
+      pendingTempMedia = [];
+      textSnapDone = false;
       activePop = null;
       editingInline = false;
       inspectorTab = "props";
@@ -436,7 +427,7 @@
         if (isEdit) {
           inner = `<div class="canvas-region-html" id="le-inline-editor" contenteditable="true" style="${esc(tmp.style.cssText)}">${unwrapLegacyTableHtml(r.html || "")}</div>`;
         } else {
-          inner = `<div class="canvas-region-html" style="${esc(tmp.style.cssText)}pointer-events:none;">${r.html || ""}</div>`;
+          inner = `<div class="canvas-region-html" style="${esc(tmp.style.cssText)}pointer-events:none;">${sanitizeRichHtml(r.html || "")}</div>`;
         }
       }
       const handles = (isSel && !r.locked && !isEdit)
@@ -724,7 +715,12 @@
           <button type="button" class="btn btn-sm" id="le-back" title="Back to Layouts">&larr;</button>
           <input class="input" id="le-name" value="${esc(draft.name)}" style="font-weight:600;width:190px;padding:5px 9px;" />
           <select class="select" id="le-ratio" style="padding:5px 8px;">
-            ${[["1920x1080", "16:9 (1080p)"], ["3840x2160", "16:9 (4K)"], ["1080x1920", "9:16 (1080p)"], ["2160x3840", "9:16 (4K)"], ["1920x1200", "16:10 Kiosk"]].map(([sz, l]) => `<option value="${sz}" ${`${cw}x${ch}` === sz ? "selected" : ""}>${l}</option>`).join("")}
+            ${(() => {
+              const presets = [["1920x1080", "16:9 (1080p)"], ["3840x2160", "16:9 (4K)"], ["1080x1920", "9:16 (1080p)"], ["2160x3840", "9:16 (4K)"], ["1920x1200", "16:10 Kiosk"]];
+              const curSz = `${cw}x${ch}`;
+              if (!presets.some(([sz]) => sz === curSz)) presets.push([curSz, `Custom (${cw}×${ch})`]);
+              return presets.map(([sz, l]) => `<option value="${sz}" ${curSz === sz ? "selected" : ""}>${l}</option>`).join("");
+            })()}
           </select>
           <button type="button" class="btn btn-sm" id="le-undo" ${state.showUndo.length ? "" : "disabled"} title="Undo (Ctrl+Z)">&#8630;</button>
           <button type="button" class="btn btn-sm" id="le-redo" ${state.showRedo.length ? "" : "disabled"} title="Redo (Ctrl+Y)">&#8631;</button>
@@ -795,18 +791,19 @@
     // Sync canvas text & raw HTML textarea live without full re-render
     const syncTextFromHtml = (newHtml, skipSource) => {
       if (!selReg) return;
-      selReg.html = newHtml;
+      const safe = sanitizeRichHtml(newHtml);
+      selReg.html = safe;
       if (skipSource !== "canvas") {
         const box = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-html`);
-        if (box) box.innerHTML = newHtml;
+        if (box) box.innerHTML = safe;
       }
       if (skipSource !== "rte") {
         const rte = el.querySelector("#le-rte");
-        if (rte) rte.innerHTML = unwrapLegacyTableHtml(newHtml);
+        if (rte) rte.innerHTML = unwrapLegacyTableHtml(safe);
       }
       if (skipSource !== "raw") {
         const raw = el.querySelector("#le-html");
-        if (raw) raw.value = newHtml;
+        if (raw) raw.value = safe;
       }
       const disp = (selReg.locked ? "Locked · " : "") + regionDisplayName(selReg, state.selectedRegionIdx, plMap);
       const lbl = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-label`);
@@ -871,6 +868,20 @@
 
     const saveShow = async (andPush = false) => {
       try {
+        // Lazily create single-media playlists only when saving (avoids orphans on Cancel)
+        for (const r of draft.regions || []) {
+          if (r.kind === "playlist" && String(r.playlist_id || "").startsWith("__temp_media__")) {
+            const pend = pendingTempMedia.find(p => p.tempId === r.playlist_id);
+            if (pend) {
+              const m = pend.media;
+              const pl = await api("/api/playlists", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: m.name, shuffle: false, items: [{ media_id: m.id, type: m.type === "video" ? "anyvideo" : m.type, duration: m.type === "image" ? 10 : -1 }] }),
+              });
+              r.playlist_id = pl.id;
+            }
+          }
+        }
         await api(`/api/shows/${encodeURIComponent(draft.id)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -884,11 +895,32 @@
         });
         if (andPush) await api("/api/push", { method: "POST" });
         toast(andPush ? `Saved & pushed "${draft.name}"` : `Saved layout "${draft.name}"`, "ok");
+        pendingTempMedia = [];
         state.showDraft = null;
+        initialDraftJson = "";
         editingInline = false;
         activePop = null;
         await loadAll();
       } catch (err) { toast(`Save failed: ${err.message}`, "err"); }
+    };
+
+    const leaveEditor = async () => {
+      const isDirty = initialDraftJson && JSON.stringify(draft) !== initialDraftJson;
+      if (isDirty) {
+        const ok = await confirmModal({
+          title: "Discard Unsaved Changes?",
+          message: `You have unsaved changes to "${draft.name}". Leave without saving?`,
+          confirmLabel: "Discard Changes",
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      pendingTempMedia = [];
+      state.showDraft = null;
+      initialDraftJson = "";
+      editingInline = false;
+      activePop = null;
+      navigate("layouts");
     };
 
     // Capture selection & prevent focus steal on toolbar/popover buttons
@@ -906,8 +938,8 @@
     }));
 
     // Top bar wiring
-    el.querySelector("#le-back").addEventListener("click", () => { editingInline = false; activePop = null; navigate("layouts"); });
-    el.querySelector("#le-cancel").addEventListener("click", () => { editingInline = false; activePop = null; navigate("layouts"); });
+    el.querySelector("#le-back").addEventListener("click", leaveEditor);
+    el.querySelector("#le-cancel").addEventListener("click", leaveEditor);
     el.querySelector("#le-preview").addEventListener("click", () => openDraftPreviewModal(draft, plMap));
     el.querySelector("#le-save").addEventListener("click", () => saveShow(false));
     el.querySelector("#le-save-push").addEventListener("click", () => saveShow(true));
@@ -926,18 +958,14 @@
       e.stopPropagation();
       togglePop(b.dataset.rail);
     }));
-    el.querySelectorAll("[data-ins-media]").forEach(b => b.addEventListener("click", async () => {
+    el.querySelectorAll("[data-ins-media]").forEach(b => b.addEventListener("click", () => {
       const m = state.media.find(x => x.id === b.dataset.insMedia); if (!m) return;
-      try {
-        const pl = await api("/api/playlists", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: m.name, shuffle: false, items: [{ media_id: m.id, type: m.type === "video" ? "anyvideo" : m.type, duration: m.type === "image" ? 10 : -1 }] }),
-        });
-        state.playlists.push(pl);
-        snapshot();
-        regs.push({ kind: "playlist", playlist_id: pl.id, left: 0, top: 0, width: Math.round(cw * 0.6), height: Math.round(ch * 0.6), zindex: regs.length + 1, fit: "fit", mute: true, opacity: 1 });
-        state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
-      } catch (err) { toast(`Insert failed: ${err.message}`, "err"); }
+      const tempId = `__temp_media__${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      pendingTempMedia.push({ tempId, media: m });
+      snapshot();
+      regs.push({ kind: "playlist", playlist_id: tempId, left: 0, top: 0, width: Math.round(cw * 0.6), height: Math.round(ch * 0.6), zindex: regs.length + 1, fit: "fit", mute: true, opacity: 1 });
+      state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
+      toast(`Inserted "${m.name}" (playlist created on Save)`, "info");
     }));
     el.querySelectorAll("[data-ins-pl]").forEach(b => b.addEventListener("click", () => {
       snapshot();
@@ -945,15 +973,18 @@
       state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
     }));
     el.querySelectorAll("[data-ins-url]").forEach(b => b.addEventListener("click", () => {
+      const su = safeHttpUrl(b.dataset.insUrl);
+      if (!su) { toast("Only http:// or https:// URLs are allowed", "err"); return; }
       snapshot();
-      regs.push({ kind: "url", url: b.dataset.insUrl, left: 60, top: 60, width: Math.round(cw * 0.5), height: Math.round(ch * 0.4), zindex: regs.length + 1, fit: "fit", opacity: 1 });
+      regs.push({ kind: "url", url: su, left: 60, top: 60, width: Math.round(cw * 0.5), height: Math.round(ch * 0.4), zindex: regs.length + 1, fit: "fit", opacity: 1 });
       state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
     }));
     const addUrlBtn = el.querySelector("#le-new-url-add");
     if (addUrlBtn) addUrlBtn.addEventListener("click", () => {
-      const u = el.querySelector("#le-new-url-inp").value.trim(); if (!u) return;
+      const su = safeHttpUrl(el.querySelector("#le-new-url-inp").value.trim());
+      if (!su) { toast("Enter a valid http:// or https:// URL", "err"); return; }
       snapshot();
-      regs.push({ kind: "url", url: u, left: 60, top: 60, width: Math.round(cw * 0.5), height: Math.round(ch * 0.4), zindex: regs.length + 1, fit: "fit", opacity: 1 });
+      regs.push({ kind: "url", url: su, left: 60, top: 60, width: Math.round(cw * 0.5), height: Math.round(ch * 0.4), zindex: regs.length + 1, fit: "fit", opacity: 1 });
       state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
     });
     el.querySelectorAll("[data-ins-txt]").forEach(b => b.addEventListener("click", () => {
@@ -1109,39 +1140,51 @@
       const shEl = el.querySelector("#le-shadow"); if (shEl) shEl.addEventListener("click", () => { snapshot(); const cur = getRegionCssObj(selReg)["text-shadow"]; setRegionCssProp(selReg, "text-shadow", (cur && cur !== "none") ? "none" : "0 2px 10px rgba(0,0,0,0.75)"); renderLayoutEditor(el); });
       const bwEl = el.querySelector("#le-bw"); if (bwEl) bwEl.addEventListener("change", () => { snapshot(); const col = (getRegionCssObj(selReg)["border"] || "").match(/#[0-9a-f]{3,6}|rgb\([^)]+\)/i)?.[0] || "#ffffff"; setRegionCssProp(selReg, "border", `${Math.max(0, Number(bwEl.value) || 0)}px solid ${col}`); renderLayoutEditor(el); });
       const brEl = el.querySelector("#le-br"); if (brEl) brEl.addEventListener("change", () => { snapshot(); setRegionCssProp(selReg, "border-radius", `${Math.max(0, Number(brEl.value) || 0)}px`); renderLayoutEditor(el); });
-      const opEl = el.querySelector("#le-op"); if (opEl) opEl.addEventListener("input", () => { selReg.opacity = Number(opEl.value) / 100; const node = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-content`); if (node) node.style.opacity = String(selReg.opacity); });
+      const opEl = el.querySelector("#le-op");
+      if (opEl) {
+        opEl.addEventListener("pointerdown", () => snapshot());
+        opEl.addEventListener("input", () => { selReg.opacity = Number(opEl.value) / 100; const node = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-content`); if (node) node.style.opacity = String(selReg.opacity); });
+      }
       const inspOpEl = el.querySelector("#le-insp-op");
-      if (inspOpEl) inspOpEl.addEventListener("input", () => {
-        selReg.opacity = Number(inspOpEl.value) / 100;
-        const node = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-content`);
-        if (node) node.style.opacity = String(selReg.opacity);
-        const lbl = el.querySelector("#le-insp-op-val");
-        if (lbl) lbl.textContent = `${inspOpEl.value}%`;
-      });
+      if (inspOpEl) {
+        inspOpEl.addEventListener("pointerdown", () => snapshot());
+        inspOpEl.addEventListener("input", () => {
+          selReg.opacity = Number(inspOpEl.value) / 100;
+          const node = el.querySelector(`[data-ridx="${state.selectedRegionIdx}"] .canvas-region-content`);
+          if (node) node.style.opacity = String(selReg.opacity);
+          const lbl = el.querySelector("#le-insp-op-val");
+          if (lbl) lbl.textContent = `${inspOpEl.value}%`;
+        });
+      }
       const padEl = el.querySelector("#le-pad");
       if (padEl) padEl.addEventListener("change", () => { snapshot(); setRegionCssProp(selReg, "padding", `${Math.max(0, Number(padEl.value) || 0)}px`); renderLayoutEditor(el); });
       const radEl = el.querySelector("#le-rad");
       if (radEl) radEl.addEventListener("change", () => { snapshot(); setRegionCssProp(selReg, "border-radius", `${Math.max(0, Number(radEl.value) || 0)}px`); renderLayoutEditor(el); });
 
-      const cf = el.querySelector("#le-ctx-fit"); if (cf) cf.addEventListener("change", (e) => { selReg.fit = e.target.value; renderLayoutEditor(el); });
-      const ct = el.querySelector("#le-ctx-trans"); if (ct) ct.addEventListener("change", (e) => { selReg.transparent = e.target.checked; renderLayoutEditor(el); });
-      const cm = el.querySelector("#le-ctx-mute"); if (cm) cm.addEventListener("change", (e) => { selReg.mute = e.target.checked; });
-      el.querySelector("#le-lock").addEventListener("click", () => { selReg.locked = !selReg.locked; if (selReg.locked) editingInline = false; renderLayoutEditor(el); });
+      const cf = el.querySelector("#le-ctx-fit"); if (cf) cf.addEventListener("change", (e) => { snapshot(); selReg.fit = e.target.value; renderLayoutEditor(el); });
+      const ct = el.querySelector("#le-ctx-trans"); if (ct) ct.addEventListener("change", (e) => { snapshot(); selReg.transparent = e.target.checked; renderLayoutEditor(el); });
+      const cm = el.querySelector("#le-ctx-mute"); if (cm) cm.addEventListener("change", (e) => { snapshot(); selReg.mute = e.target.checked; });
+      el.querySelector("#le-lock").addEventListener("click", () => { snapshot(); selReg.locked = !selReg.locked; if (selReg.locked) editingInline = false; renderLayoutEditor(el); });
       el.querySelector("#le-dup").addEventListener("click", () => { snapshot(); const c = JSON.parse(JSON.stringify(selReg)); c.locked = false; c.left = (c.left || 0) + 40; c.top = (c.top || 0) + 40; c.zindex = (c.zindex || 0) + 1; regs.push(c); state.selectedRegionIdx = regs.length - 1; renderLayoutEditor(el); });
       el.querySelector("#le-del-reg").addEventListener("click", () => { if (selReg.locked) return; snapshot(); regs.splice(state.selectedRegionIdx, 1); state.selectedRegionIdx = 0; editingInline = false; renderLayoutEditor(el); });
       [["#le-left", "left"], ["#le-top", "top"], ["#le-w", "width"], ["#le-h", "height"]].forEach(([id, k]) => {
         const inp = el.querySelector(id);
         if (inp) inp.addEventListener("change", (e) => { snapshot(); selReg[k] = Math.max(0, parseInt(e.target.value, 10) || 0); renderLayoutEditor(el); });
       });
-      const plEl = el.querySelector("#le-pl"); if (plEl) plEl.addEventListener("change", (e) => { selReg.playlist_id = e.target.value; renderLayoutEditor(el); });
-      const urlEl = el.querySelector("#le-url"); if (urlEl) urlEl.addEventListener("input", (e) => { selReg.url = e.target.value; });
+      const plEl = el.querySelector("#le-pl"); if (plEl) plEl.addEventListener("change", (e) => { snapshot(); selReg.playlist_id = e.target.value; renderLayoutEditor(el); });
+      const urlEl = el.querySelector("#le-url"); if (urlEl) urlEl.addEventListener("change", (e) => { snapshot(); selReg.url = e.target.value; });
 
       // Right-panel WYSIWYG Rich Text Editor wiring
       const rte = el.querySelector("#le-rte");
       if (rte) {
-        rte.addEventListener("input", () => syncTextFromHtml(sanitizeRichHtml(rte.innerHTML), "rte"));
+        rte.addEventListener("focus", () => { textSnapDone = false; });
+        rte.addEventListener("input", () => {
+          if (!textSnapDone) { snapshot(); textSnapDone = true; }
+          syncTextFromHtml(sanitizeRichHtml(rte.innerHTML), "rte");
+        });
         rte.addEventListener("paste", (e) => {
           e.preventDefault();
+          snapshot();
           const html = e.clipboardData.getData("text/html");
           const txt = e.clipboardData.getData("text/plain");
           document.execCommand("insertHTML", false, html ? sanitizeRichHtml(html) : esc(txt).replace(/\n/g, "<br>"));
@@ -1149,6 +1192,7 @@
       }
       el.querySelectorAll("[data-rte-cmd]").forEach(b => b.addEventListener("click", () => {
         if (!rte) return;
+        snapshot();
         const host = restoreSavedSelection(el) || rte;
         host.focus();
         document.execCommand(b.dataset.rteCmd, false, null);
@@ -1199,9 +1243,14 @@
       const inl = el.querySelector("#le-inline-editor");
       if (inl) {
         inl.focus();
-        inl.addEventListener("input", () => syncTextFromHtml(sanitizeRichHtml(inl.innerHTML), "canvas"));
+        inl.addEventListener("focus", () => { textSnapDone = false; });
+        inl.addEventListener("input", () => {
+          if (!textSnapDone) { snapshot(); textSnapDone = true; }
+          syncTextFromHtml(sanitizeRichHtml(inl.innerHTML), "canvas");
+        });
         inl.addEventListener("paste", (e) => {
           e.preventDefault();
+          snapshot();
           const html = e.clipboardData.getData("text/html");
           const txt = e.clipboardData.getData("text/plain");
           document.execCommand("insertHTML", false, html ? sanitizeRichHtml(html) : esc(txt).replace(/\n/g, "<br>"));
@@ -1331,9 +1380,18 @@
     });
   }
 
-  // Global keyboard shortcuts (active only inside Layout Editor, guarded against editable hosts)
+  // Debounced resize rescale
+  window.addEventListener("resize", () => {
+    if (state.view !== "layouts" || !state.editingShowId || !state.showDraft || !rootEl) return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => renderLayoutEditor(rootEl), 120);
+  });
+
+  // Global keyboard shortcuts (active only inside Layout Editor, guarded against modals & editable hosts)
   document.addEventListener("keydown", (e) => {
     if (state.view !== "layouts" || !state.editingShowId || !state.showDraft || !rootEl) return;
+    const modal = document.getElementById("modal-backdrop");
+    if (modal && !modal.classList.contains("hidden")) return;
     if (e.key === "Escape") {
       if (editingInline) { editingInline = false; activePop = null; renderLayoutEditor(rootEl); }
       else if (activePop) { activePop = null; syncPopoversDom(rootEl); }
@@ -1369,6 +1427,9 @@
       const r = (state.showDraft.regions || [])[state.selectedRegionIdx];
       if (!r || r.locked) return;
       e.preventDefault();
+      state.showUndo.push(JSON.stringify(state.showDraft));
+      if (state.showUndo.length > 30) state.showUndo.shift();
+      state.showRedo = [];
       const step = e.shiftKey ? 10 : 1;
       if (e.key === "ArrowLeft") r.left = Math.max(0, (r.left || 0) - step);
       if (e.key === "ArrowRight") r.left = (r.left || 0) + step;

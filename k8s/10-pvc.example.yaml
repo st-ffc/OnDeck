@@ -6,7 +6,8 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: vsan-default
+  # Uncomment and set to match your cluster if you don't use the default StorageClass:
+  # storageClassName: standard
   resources:
     requests:
       storage: 20Gi

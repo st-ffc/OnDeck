@@ -3,11 +3,9 @@ setlocal
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo Requesting Administrator privileges for raw SD card flashing...
-    if "%~1"=="" (
-        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    ) else (
-        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
-    )
+    set "ONDECK_CMD=%~f0"
+    set "ONDECK_ARGS=%*"
+    powershell.exe -NoProfile -Command "$f=$env:ONDECK_CMD; $a=$env:ONDECK_ARGS; if([string]::IsNullOrWhiteSpace($a)){Start-Process -FilePath $f -Verb RunAs}else{Start-Process -FilePath $f -ArgumentList $a -Verb RunAs}"
     exit /b
 )
 

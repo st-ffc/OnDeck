@@ -13,23 +13,24 @@ router = APIRouter(prefix="/api/v2", tags=["yodeck-compat"])
 
 
 def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
+    # Fail closed whenever REQUIRE_API_TOKEN is true OR an API_TOKEN is configured.
+    must_auth = bool(config.REQUIRE_API_TOKEN or config.API_TOKEN)
+    if not must_auth:
+        return
     if not config.API_TOKEN:
-        return
+        raise HTTPException(status_code=503, detail="API token authentication is required but ONDECK_API_TOKEN is not configured")
     if not authorization:
-        if config.REQUIRE_API_TOKEN:
-            raise HTTPException(status_code=401, detail="Missing Authorization header")
-        return
+        raise HTTPException(status_code=401, detail="Missing Authorization header")
     parts = authorization.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "token" or not hmac.compare_digest(parts[1].strip(), config.API_TOKEN):
+    if len(parts) != 2 or parts[0].lower() not in ("token", "bearer") or not hmac.compare_digest(parts[1].strip(), config.API_TOKEN):
         raise HTTPException(status_code=401, detail="Invalid API token")
 
 
 def _format_broadcast(conn, alert: Dict[str, Any]) -> Dict[str, Any]:
-    gid = alert.get("active_group_id") or alert.get("target_group_id")
+    gid = alert.get("active_group_id") if alert.get("active_group_id") is not None else alert.get("target_group_id")
     screen_ids: List[str] = list(alert.get("target_screen_ids") or [])
     if gid is not None:
         screen_ids.extend(db.get_group_screen_ids(conn, int(gid)))
-    # Resolve numeric yodeck IDs where available for compatibility
     numeric_screens = []
     seen = set()
     for sid in screen_ids:
@@ -57,11 +58,10 @@ def _format_broadcast(conn, alert: Dict[str, Any]) -> Dict[str, Any]:
 
 def _target_ids_for_alert(conn, alert: Dict[str, Any]) -> Set[str]:
     targets: Set[str] = {str(x) for x in (alert.get("target_screen_ids") or [])}
-    gid = alert.get("active_group_id") or alert.get("target_group_id")
+    gid = alert.get("active_group_id") if alert.get("active_group_id") is not None else alert.get("target_group_id")
     if gid is not None:
         for sid in db.get_group_screen_ids(conn, int(gid)):
             targets.add(str(sid))
-    # Include yodeck numeric IDs too in case players connect using either id
     expanded = set(targets)
     for sid in list(targets):
         sc = db.find_screen(conn, sid)
@@ -88,12 +88,26 @@ async def broadcast_emergency_alert(alert_id: int, request: Request):
         if not row:
             raise HTTPException(status_code=404, detail=f"Emergency alert {alert_id} not found")
         alert = db.row_to_alert(row)
-        duration = int(body.get("duration") or alert.get("default_duration") or 14400)
+        raw_dur = body.get("duration") if body.get("duration") is not None else (alert.get("default_duration") or 14400)
+        try:
+            duration = int(raw_dur)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="duration must be an integer")
+        if duration < 10 or duration > 604800:
+            raise HTTPException(status_code=422, detail="duration must be between 10 and 604800 seconds")
+
         group_override = body.get("broadcast_screen_group")
-        active_group_id = int(group_override) if group_override is not None else alert.get("target_group_id")
+        if group_override is not None:
+            try:
+                active_group_id = int(group_override)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="broadcast_screen_group must be an integer")
+        else:
+            active_group_id = alert.get("target_group_id")
 
         now_utc = datetime.now(timezone.utc)
         end_utc = now_utc + timedelta(seconds=duration)
+        db.begin_immediate(conn)
         conn.execute(
             """UPDATE emergency_alerts
                SET active = 1, active_group_id = ?, start_time = ?, end_time = ?
@@ -127,6 +141,7 @@ async def get_active_broadcasts():
 async def clear_all_broadcasts_internal(actor: str = "API v2"):
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         active = scheduler.get_active_alerts(conn, datetime.now(scheduler.TZ))
         targets: Set[str] = set()
         terminated_ids = []
@@ -163,9 +178,10 @@ async def get_screen_compat(screen_id: str):
             w, h = int(res_parts[0]), int(res_parts[1])
         except Exception:
             w, h = 1920, 1080
-        online = (sc["status"] == "online") or hub.is_connected(sc["id"]) or (
+        online = hub.is_connected(sc["id"]) or (
             sc.get("yodeck_screen_id") is not None and hub.is_connected(str(sc["yodeck_screen_id"]))
-        )
+        ) or db.is_recently_seen(sc.get("last_seen"))
+        eff_ip = sc.get("ip") or sc.get("reported_ip") or "UNKNOWN"
         return {
             "id": sc["yodeck_screen_id"] if sc.get("yodeck_screen_id") is not None else sc["id"],
             "name": sc["name"],
@@ -173,10 +189,10 @@ async def get_screen_compat(screen_id: str):
                 "online": online,
                 "last_seen": sc.get("last_seen"),
             },
-            "last_ip_address": sc.get("ip") or "Unknown",
+            "last_ip_address": eff_ip,
             "player_status": {
                 "public_ip": {
-                    "eth0": {"ip_v4": sc.get("ip") or "UNKNOWN"}
+                    "eth0": {"ip_v4": eff_ip}
                 },
                 "screen_resolution": [w, h],
                 "uptime": sc.get("uptime"),
@@ -193,6 +209,7 @@ async def push_all_screens_internal(actor: str = "API v2"):
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         pending = db.get_pending_changes(conn)
         conn.execute("UPDATE screens SET last_pushed = ?", (now_iso,))
         db.reset_pending_changes(conn)

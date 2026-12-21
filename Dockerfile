@@ -11,22 +11,25 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ONDECK_TIMEZONE=America/Los_Angeles \
     ONDECK_LISTEN_PORT=8080
 
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata curl ffmpeg openssh-client && \
-    rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata curl ffmpeg openssh-client openssl && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 1000 ondeck && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin ondeck
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server ./server
-COPY scripts ./scripts
 COPY player ./player
 COPY provisioner ./provisioner
 
-RUN mkdir -p /data/media/videos /data/media/images /data/thumbs
+RUN mkdir -p /data/media/videos /data/media/images /data/thumbs && \
+    chown -R ondeck:ondeck /app /data
+
+USER ondeck
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${ONDECK_LISTEN_PORT:-8080}/healthz" || exit 1'
 
-CMD ["uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["sh", "-c", "exec uvicorn server.main:app --host 0.0.0.0 --port ${ONDECK_LISTEN_PORT:-8080} --proxy-headers"]

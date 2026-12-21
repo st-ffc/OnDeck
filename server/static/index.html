@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OnDeck — Dashboard</title>
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=14" />
 </head>
 <body>
   <div class="app-shell">
@@ -25,13 +25,13 @@
       </div>
 
       <nav class="side-nav">
-        <button class="nav-item active" data-nav="dashboard">
+        <button class="nav-item active" data-nav="dashboard" title="Dashboard">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8M8 14v-3M12 14V8M16 14v-2"/></svg>
           <span>Dashboard</span>
         </button>
 
         <div class="nav-group" id="nav-media-group">
-          <button class="nav-item nav-media-parent" id="nav-media-toggle" type="button">
+          <button class="nav-item nav-media-parent" id="nav-media-toggle" type="button" title="Media">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
             <span>Media</span>
             <svg class="nav-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
@@ -56,27 +56,27 @@
           </div>
         </div>
 
-        <button class="nav-item" data-nav="playlists">
+        <button class="nav-item" data-nav="playlists" title="Playlists">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><path d="M4 6h12M4 12h12M4 18h8"/><path d="M18 14v6M15 17h6"/></svg>
           <span>Playlists</span>
         </button>
 
-        <button class="nav-item" data-nav="layouts">
+        <button class="nav-item" data-nav="layouts" title="Layouts">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
           <span>Layouts</span>
         </button>
 
-        <button class="nav-item" data-nav="schedules">
+        <button class="nav-item" data-nav="schedules" title="Schedules">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg>
           <span>Schedules</span>
         </button>
 
-        <button class="nav-item" data-nav="screens">
+        <button class="nav-item" data-nav="screens" title="Screens">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><polygon points="10.5,8.5 14.5,10.5 10.5,12.5" fill="currentColor" stroke="none"/></svg>
           <span>Screens</span>
         </button>
 
-        <button class="nav-item" data-nav="alerts" data-mis-only="true">
+        <button class="nav-item" data-nav="alerts" data-mis-only="true" title="Emergency Alerts">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85"><path d="M12 3L2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>
           <span>Emergency Alerts</span>
           <span class="nav-badge-alert hidden" id="nav-alerts-badge">0</span>
@@ -200,11 +200,11 @@
   <!-- Toast Stack -->
   <div id="toast-stack" class="toast-stack"></div>
 
-  <script src="/static/core.js?v=13"></script>
-  <script src="/static/views-dashboard.js?v=13"></script>
-  <script src="/static/views-screens.js?v=13"></script>
-  <script src="/static/views-content.js?v=13"></script>
-  <script src="/static/views-layout-editor.js?v=13"></script>
-  <script src="/static/views-schedules-alerts.js?v=13"></script>
+  <script src="/static/core.js?v=14"></script>
+  <script src="/static/views-dashboard.js?v=14"></script>
+  <script src="/static/views-screens.js?v=14"></script>
+  <script src="/static/views-content.js?v=14"></script>
+  <script src="/static/views-layout-editor.js?v=14"></script>
+  <script src="/static/views-schedules-alerts.js?v=14"></script>
 </body>
 </html>

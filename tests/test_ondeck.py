@@ -65,7 +65,7 @@ def _build_synthetic_catalog() -> dict:
 
     return {
         "screen_groups": [
-            {"id": 1848, "name": "Broadcast Zone", "description": "Emergency broadcast zone", "screen_ids": ["scr_lobby"]},
+            {"key": "1848", "id": 1848, "name": "Broadcast Zone", "description": "Emergency broadcast zone", "screen_ids": ["scr_lobby"]},
             {"id": 2001, "name": "Event Displays", "description": "Live event pair", "screen_ids": ["scr_evt_left", "scr_evt_right"]},
             {"id": 2002, "name": "Cafe", "description": "Cafe menu boards", "screen_ids": ["scr_cafe"]},
             {"id": 2003, "name": "Meetings", "description": "Conference room displays", "screen_ids": ["scr_conf"]},
@@ -462,7 +462,7 @@ def test_full_crud_and_pending_changes_lifecycle(seeded_env):
     mod_regions = json.loads(json.dumps(orig_regions))
     mod_regions[html_idx]["html"] = "Updated Soup Special:"
     assert client.put(f"/api/shows/{menu_thu['id']}", json={"regions": mod_regions}, cookies=mis).status_code == 200
-    man = client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00").json()
+    man = client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00", cookies=mis).json()
     assert any(r.get("html") == "Updated Soup Special:" for r in man["regions"] if r.get("kind") == "html")
 
     # 3. Schedule create -> PUT -> DELETE
@@ -673,10 +673,12 @@ def test_rbac_marketing_vs_mis_and_csrf(seeded_env):
     assert r_al.status_code == 200
     assert client.post("/api/alerts/clear", cookies=mis).status_code == 200
 
-    # CSRF Origin check blocks mismatched Origin on cookie-authenticated POST, allows matching Origin
+    # CSRF Origin check blocks mismatched Origin/scheme on cookie-authenticated POST, allows matching Origin
     r_csrf_bad = client.post("/api/push", cookies=mis, headers={"Origin": "https://evil.example.com", "Host": "ondeck.example.com"})
     assert r_csrf_bad.status_code == 403
-    r_csrf_ok = client.post("/api/push", cookies=mis, headers={"Origin": "https://ondeck.example.com", "Host": "ondeck.example.com"})
+    r_csrf_scheme = client.post("/api/push", cookies=mis, headers={"Origin": "https://ondeck.example.com", "Host": "ondeck.example.com"})
+    assert r_csrf_scheme.status_code == 403
+    r_csrf_ok = client.post("/api/push", cookies=mis, headers={"Origin": "http://ondeck.example.com", "Host": "ondeck.example.com"})
     assert r_csrf_ok.status_code == 200
 
 
@@ -1320,8 +1322,12 @@ def test_overhaul_screen_fields_network_alert_stop_and_mute_defaults(seeded_env,
         "resolution": "1920x1080",
         "network_mode": "ethernet",
     })
-    assert '"mute_audio": true' in fb_sh
-    assert '"sound_output": "muted"' in fb_sh
+    import base64 as _b64, re as _re
+    m_cfg = _re.search(r'python3 - "\$CHROMIUM_BIN" (\S+) << \'PYEOF\'', fb_sh)
+    assert m_cfg, "Missing base64 agent config payload in firstboot.sh"
+    embedded_cfg = json.loads(_b64.b64decode(m_cfg.group(1).strip("'\"")).decode("utf-8"))
+    assert embedded_cfg["mute_audio"] is True
+    assert embedded_cfg["sound_output"] == "muted"
 
 
 def test_agent_standalone_url_and_cdp_navigate(tmp_path, monkeypatch):
@@ -1703,6 +1709,17 @@ def test_transitions_api_manifest_and_agent_temp_url(seeded_env, tmp_path, monke
         # Clear alert state first
         kiosk.desired_external_url = None
         kiosk.active_url = kiosk.player_url
+        # Missing X-OnDeck-Local-Token must be rejected with 403
+        req_unauth = urllib.request.Request(
+            f"http://127.0.0.1:{lport}/local/play-url",
+            data=json.dumps({"url": "https://alerts.example.com/live", "duration": 12}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_unauth, timeout=3)
+        assert exc_info.value.code == 403
+
         req = urllib.request.Request(
             f"http://127.0.0.1:{lport}/local/play-url",
             data=json.dumps({
@@ -1711,7 +1728,7 @@ def test_transitions_api_manifest_and_agent_temp_url(seeded_env, tmp_path, monke
                 "transition": {"type": "fade", "duration_ms": 600},
                 "resume": {"sig": "abc", "order": [0, 1], "next_idx": 1},
             }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-OnDeck-Local-Token": state.local_token},
             method="POST",
         )
         res = json.loads(urllib.request.urlopen(req, timeout=3).read().decode("utf-8"))
@@ -1824,7 +1841,7 @@ def test_show_background_color_and_rich_regions(seeded_env):
     assert ru.json()["background_color"] == "#261c12"
 
     # Manifest delivers show.background_color and HTML regions carry inline CSS
-    man_buf = client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00").json()
+    man_buf = client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00", cookies=mis).json()
     assert man_buf["show"]["background_color"] == "#000000"
     html_regs = [r for r in man_buf["regions"] if r["kind"] == "html"]
     assert html_regs and any("font-size:" in (r.get("css") or "") for r in html_regs)
@@ -1842,7 +1859,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.2.0"
+    assert mod.AGENT_VERSION == "1.3.0"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1858,13 +1875,13 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
 
     from server.main import app
     client = TestClient(app)
-    r_css = client.get("/static/style.css?v=13")
+    r_css = client.get("/static/style.css?v=14")
     assert r_css.status_code == 200
     assert r_css.headers.get("cache-control") == "no-cache"
     assert ".inspector-tabs" in r_css.text
     assert ".yd-rte-wrap" in r_css.text
 
-    r_js = client.get("/static/views-layout-editor.js?v=13")
+    r_js = client.get("/static/views-layout-editor.js?v=14")
     assert r_js.status_code == 200
     assert r_js.headers.get("cache-control") == "no-cache"
     assert "applyNativeCss" in r_js.text and "togglePop" in r_js.text and "colorLuminance" in r_js.text
@@ -1875,7 +1892,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.2.0"
+    assert mod.AGENT_VERSION == "1.3.0"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -1892,6 +1909,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     assert "AcceleratedVideoDecodeLinuxZeroCopyGL" in txt_wl
     assert "wlr-randr" in txt_wl and "90" in txt_wl
     assert "--remote-debugging-port=9222" in txt_wl
+    assert "--remote-allow-origins=*" not in txt_wl
 
     fleet_src = (ROOT_DIR / "server" / "fleet.py").read_text()
     assert "grim" in fleet_src and "/run/ondeck-wayland" in fleet_src
@@ -1912,3 +1930,108 @@ def test_open_source_clean_defaults(seeded_env, monkeypatch):
     body = rd.json()
     assert body["default_ssid"] == ""
     assert body["admin_key_present"] is False
+
+
+def test_code_review_security_and_crud_fixes(seeded_env, monkeypatch, tmp_path):
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+
+    # 1. Group POST/DELETE CRUD with auto-allocated numeric id
+    rg = client.post("/api/groups", json={"name": "Lobby Test Zone", "description": "desc"}, cookies=mis)
+    assert rg.status_code == 200
+    g_data = rg.json()
+    assert g_data["key"] == "lobby-test-zone"
+    assert isinstance(g_data["id"], int) and g_data["id"] >= 2001
+    assert client.delete(f"/api/groups/{g_data['key']}", cookies=mis).status_code == 200
+
+    # 2. Alert POST/DELETE CRUD sets target_type and validates URL
+    assert client.post("/api/alerts", json={"name": "Bad Alert", "default_url": "javascript:alert(1)"}, cookies=mis).status_code == 400
+    ra = client.post("/api/alerts", json={"name": "Weather Test", "default_url": "https://alerts.example.com/wx", "target_group_id": 1848}, cookies=mis)
+    assert ra.status_code == 200
+    a_data = ra.json()
+    assert a_data["target_type"] == "group"
+    assert client.delete(f"/api/alerts/{a_data['id']}", cookies=mis).status_code == 200
+
+    # 3. Heartbeat reported_ip never overwrites admin-configured screens.ip
+    hb = client.post("/api/player/192.0.2.59/heartbeat", json={"ip": "203.0.113.99", "player_mode": "ondeck"})
+    assert hb.status_code == 200
+    sc = next(s for s in client.get("/api/screens", cookies=mis).json() if s["yodeck_screen_id"] == 651830)
+    assert sc["ip"] == "192.0.2.59"
+    assert sc["reported_ip"] == "203.0.113.99"
+
+    # 4. Fail-closed /api/v2/* auth (Bearer accepted; 503 when required with empty token)
+    rb = client.get("/api/v2/emergency-alerts/broadcasts/", headers={"Authorization": "Bearer test-secret-token"})
+    assert rb.status_code == 200
+    monkeypatch.setattr(config, "API_TOKEN", "")
+    monkeypatch.setattr(config, "REQUIRE_API_TOKEN", True)
+    r503 = client.get("/api/v2/emergency-alerts/broadcasts/", headers={"Authorization": "Bearer anything"})
+    assert r503.status_code == 503
+    monkeypatch.setattr(config, "API_TOKEN", "test-secret-token")
+
+    # 5. HTML/CSS/URL sanitization in shows and media
+    rsh = client.post(
+        "/api/shows",
+        json={
+            "name": "Sanitize Test",
+            "regions": [
+                {
+                    "kind": "html",
+                    "html": '<b>Hi</b><script>alert(1)</script><svg onload="alert(2)"></svg><a href="javascript:alert(3)">x</a>',
+                    "css": "color: #ffffff; background: url(javascript:alert(4));",
+                }
+            ],
+        },
+        cookies=mis,
+    )
+    assert rsh.status_code == 200
+    sh = rsh.json()
+    h_out = sh["regions"][0]["html"].lower()
+    assert "<b>hi</b>" in h_out
+    assert "<script" not in h_out and "<svg" not in h_out and "javascript:" not in h_out
+    assert "url(" not in (sh["regions"][0]["css"] or "").lower()
+    assert client.delete(f"/api/shows/{sh['id']}", cookies=mis).status_code == 200
+    assert client.post("/api/media/url", json={"name": "Bad", "url": "javascript:alert(1)"}, cookies=mis).status_code == 400
+
+    # 6. RFC 9110 suffix Range and invalid Range -> 416
+    from server.main import _parse_range_header
+    assert _parse_range_header("bytes=-10", 100) == (90, 99)
+    assert _parse_range_header("bytes=0-9", 100) == (0, 9)
+    assert _parse_range_header("bytes=abc-def", 100) is None
+    assert _parse_range_header("bytes=200-300", 100) is None
+
+    # 7. Logout jti revocation rejects reused cookie
+    tok_pair = _make_cookie("mis", username="rev.test")
+    assert client.get("/api/auth/me", cookies=tok_pair).status_code == 200
+    assert client.post("/api/auth/logout", cookies=tok_pair).status_code == 200
+    assert client.get("/api/auth/me", cookies=tok_pair).status_code == 401
+
+    # 8. Overnight weekly schedule rule matching across midnight
+    rule = {"rule_type": "weekly", "enabled": True, "days_of_week": [4], "start_time": "22:00", "end_time": "02:00"}
+    assert scheduler._rule_matches_now(rule, scheduler.parse_dt("2026-12-25T23:30:00-08:00")) is True  # Fri 23:30
+    assert scheduler._rule_matches_now(rule, scheduler.parse_dt("2026-12-26T01:30:00-08:00")) is True  # Sat 01:30
+    assert scheduler._rule_matches_now(rule, scheduler.parse_dt("2026-12-26T03:00:00-08:00")) is False
+
+    # 9. SelfUpdater HTTPS enforcement, AST check, crash rollback, and 1.2.0 exec_module compat
+    agent_path = ROOT_DIR / "player" / "agent.py"
+    import importlib.machinery
+    loader = importlib.machinery.SourceFileLoader("ondeck_v12_chk", str(agent_path))
+    spec = importlib.util.spec_from_loader("ondeck_v12_chk", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    assert callable(mod.main)
+
+    ag_file = tmp_path / "agent.py"
+    bak_file = tmp_path / "agent.py.bak"
+    ag_file.write_text("AGENT_VERSION='broken'\ndef main(): pass\n")
+    bak_file.write_text("AGENT_VERSION='good'\ndef main(): pass\n")
+    upd_http = mod.SelfUpdater({"server_url": "http://198.51.100.5:8080", "cache_dir": str(tmp_path), "auto_update": True}, agent_path=str(ag_file), jitter=False)
+    assert upd_http._updates_transport_allowed() is False
+    assert upd_http.check_and_apply({"agent_sha256": "deadbeef"}) is False
+    # 3 consecutive fast boots triggers rollback to .bak
+    assert upd_http.record_boot_and_check_rollback() is False
+    assert upd_http.record_boot_and_check_rollback() is False
+    assert upd_http.record_boot_and_check_rollback() is True
+    assert "good" in ag_file.read_text()
+
+    # 10. ?at= manifest preview requires auth when AUTH_ENABLED=True
+    assert client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00").status_code == 401

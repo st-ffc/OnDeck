@@ -64,7 +64,14 @@ function Find-XzExtractor {
     if ($cmdXz) { return @{ Type = "xz"; Path = $cmdXz.Source } }
 
     $cmdPy = Get-Command "python.exe" -ErrorAction SilentlyContinue
-    if ($cmdPy) { return @{ Type = "python"; Path = $cmdPy.Source } }
+    if ($cmdPy -and ($cmdPy.Source -notmatch "\\WindowsApps\\python\.exe$")) {
+        try {
+            $p = Start-Process -FilePath $cmdPy.Source -ArgumentList @("-c", "import lzma") -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -eq 0) {
+                return @{ Type = "python"; Path = $cmdPy.Source }
+            }
+        } catch {}
+    }
     return $null
 }
 
@@ -103,6 +110,7 @@ function Resolve-RpiOsImageInfo {
                 Url = $picked.url
                 FileName = $fname
                 DownloadSize = [int64]($picked.image_download_size)
+                Sha256 = [string]($picked.image_download_sha256)
             }
         }
     } catch {}
@@ -111,7 +119,21 @@ function Resolve-RpiOsImageInfo {
         Url = $fallbackUrl
         FileName = $fallbackName
         DownloadSize = 0
+        Sha256 = ""
     }
+}
+
+function Test-ImageIntegrity {
+    param([string]$Path, [string]$ExpectedSha, [int64]$ExpectedSize)
+    if (-not (Test-Path $Path)) { return $false }
+    $fi = Get-Item $Path
+    if ($fi.Length -le 100MB) { return $false }
+    if ($ExpectedSize -gt 0 -and $fi.Length -ne $ExpectedSize) { return $false }
+    if ($ExpectedSha -and $ExpectedSha.Trim().Length -eq 64) {
+        $got = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($got -ne $ExpectedSha.Trim().ToLowerInvariant()) { return $false }
+    }
+    return $true
 }
 
 function Ensure-OsImageDownloaded {
@@ -120,8 +142,8 @@ function Ensure-OsImageDownloaded {
     & $Log "Resolving official Raspberry Pi OS Lite ($Flavor, 64-bit) download URL..."
     $info = Resolve-RpiOsImageInfo -Flavor $Flavor
     $dest = Join-Path $CacheRoot $info.FileName
-    if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 100MB)) {
-        & $Log "Using cached image: $dest"
+    if (Test-ImageIntegrity -Path $dest -ExpectedSha $info.Sha256 -ExpectedSize $info.DownloadSize) {
+        & $Log "Using verified cached image: $dest"
         & $Progress 100 "Cached image ready"
         return $dest
     }
@@ -132,43 +154,54 @@ function Ensure-OsImageDownloaded {
     $req.Timeout = 30000
     $req.ReadWriteTimeout = 60000
     $req.AllowAutoRedirect = $true
-    $resp = $req.GetResponse()
+    $ok = $false
     try {
-        $total = $resp.ContentLength
-        if ($total -le 0 -and $info.DownloadSize -gt 0) { $total = $info.DownloadSize }
-        $inStream = $resp.GetResponseStream()
-        $outStream = [System.IO.File]::Create($tmp)
+        $resp = $req.GetResponse()
         try {
-            $buf = New-Object byte[] (1MB)
-            $readTotal = [int64]0
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $lastTick = 0
-            while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
-                $outStream.Write($buf, 0, $n)
-                $readTotal += $n
-                if (($sw.ElapsedMilliseconds - $lastTick) -ge 250) {
-                    $lastTick = $sw.ElapsedMilliseconds
-                    $mb = [math]::Round($readTotal / 1MB, 1)
-                    $rate = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($readTotal / 1MB) / $sw.Elapsed.TotalSeconds, 1) } else { 0 }
-                    if ($total -gt 0) {
-                        $pct = [math]::Min(99, [int](($readTotal * 100) / $total))
-                        $totMb = [math]::Round($total / 1MB, 1)
-                        & $Progress $pct "Downloading $mb / $totMb MB ($rate MB/s)"
-                    } else {
-                        & $Progress 0 "Downloading $mb MB ($rate MB/s)"
+            $total = $resp.ContentLength
+            if ($total -le 0 -and $info.DownloadSize -gt 0) { $total = $info.DownloadSize }
+            $inStream = $resp.GetResponseStream()
+            $outStream = [System.IO.File]::Create($tmp)
+            try {
+                $buf = New-Object byte[] (1MB)
+                $readTotal = [int64]0
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $lastTick = 0
+                while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $outStream.Write($buf, 0, $n)
+                    $readTotal += $n
+                    if (($sw.ElapsedMilliseconds - $lastTick) -ge 250) {
+                        $lastTick = $sw.ElapsedMilliseconds
+                        $mb = [math]::Round($readTotal / 1MB, 1)
+                        $rate = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($readTotal / 1MB) / $sw.Elapsed.TotalSeconds, 1) } else { 0 }
+                        if ($total -gt 0) {
+                            $pct = [math]::Min(99, [int](($readTotal * 100) / $total))
+                            $totMb = [math]::Round($total / 1MB, 1)
+                            & $Progress $pct "Downloading $mb / $totMb MB ($rate MB/s)"
+                        } else {
+                            & $Progress 0 "Downloading $mb MB ($rate MB/s)"
+                        }
                     }
                 }
+            } finally {
+                $outStream.Close()
+                $inStream.Close()
             }
         } finally {
-            $outStream.Close()
-            $inStream.Close()
+            $resp.Close()
         }
+        if (-not (Test-ImageIntegrity -Path $tmp -ExpectedSha $info.Sha256 -ExpectedSize $info.DownloadSize)) {
+            throw "Downloaded image failed size or SHA-256 integrity check."
+        }
+        Move-Item -Path $tmp -Destination $dest -Force
+        $ok = $true
     } finally {
-        $resp.Close()
+        if (-not $ok -and (Test-Path $tmp)) {
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        }
     }
-    Move-Item -Path $tmp -Destination $dest -Force
-    & $Progress 100 "Download complete"
-    & $Log "Saved image to cache: $dest"
+    & $Progress 100 "Download complete & verified"
+    & $Log "Saved verified image to cache: $dest"
     return $dest
 }
 
@@ -186,6 +219,7 @@ function Get-SafeRemovableDisks {
     $disks = Get-Disk | Where-Object {
         (-not $_.IsSystem) -and
         (-not $_.IsBoot) -and
+        (-not $_.IsOffline) -and
         ($sysDiskNums -notcontains $_.Number) -and
         ($_.Size -ge 512MB) -and
         ([string]$_.OperationalStatus -notmatch "No Media") -and
@@ -204,6 +238,7 @@ function Get-SafeRemovableDisks {
         $sizeGb = [math]::Round($d.Size / 1GB, 1)
         $out += [PSCustomObject]@{
             Number = $d.Number
+            UniqueId = [string]$d.UniqueId
             FriendlyName = $d.FriendlyName
             SizeBytes = [int64]$d.Size
             SizeGb = $sizeGb
@@ -213,6 +248,21 @@ function Get-SafeRemovableDisks {
         }
     }
     return $out
+}
+
+function Assert-TargetDiskSafe {
+    param([int]$TargetDiskNum, [string]$ExpectedUniqueId = "", [int64]$ExpectedSizeBytes = 0)
+    $safe = Get-SafeRemovableDisks | Where-Object { $_.Number -eq $TargetDiskNum } | Select-Object -First 1
+    if (-not $safe) {
+        throw "Disk $TargetDiskNum is not a safe online removable drive. Aborting to prevent data loss."
+    }
+    if ($ExpectedUniqueId -and $safe.UniqueId -ne $ExpectedUniqueId) {
+        throw "Disk $TargetDiskNum identity changed during operation (expected UniqueId '$ExpectedUniqueId', got '$($safe.UniqueId)'). Aborting."
+    }
+    if ($ExpectedSizeBytes -gt 0 -and $safe.SizeBytes -ne $ExpectedSizeBytes) {
+        throw "Disk $TargetDiskNum capacity changed during operation (expected $ExpectedSizeBytes bytes, got $($safe.SizeBytes)). Aborting."
+    }
+    return $safe
 }
 
 # ------------------------------------------------------------------------------
@@ -277,8 +327,9 @@ public static class OnDeckRawDisk {
 
     public static bool LockAndDismount(SafeFileHandle h) {
         uint ret;
-        DeviceIoControl(h, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
-        return DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+        bool locked = DeviceIoControl(h, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+        bool dismounted = DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+        return locked && dismounted;
     }
 
     public static void Unlock(SafeFileHandle h) {
@@ -387,7 +438,10 @@ public static class OnDeckRawDisk {
             throw new IOException("SetFilePointerEx(0) failed (Win32 error " + err + ").");
         }
         WriteAllAligned(diskHandle, firstChunk, firstLen, 0);
-        FlushFileBuffers(diskHandle);
+        if (!FlushFileBuffers(diskHandle)) {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("FlushFileBuffers failed (Win32 error " + err + "). SD card write may be incomplete.");
+        }
         if (progressCb != null) {
             double mbps = sw.Elapsed.TotalSeconds > 0 ? (total / 1048576.0) / sw.Elapsed.TotalSeconds : 0;
             progressCb(total, expectedBytes, mbps);
@@ -428,15 +482,20 @@ function Invoke-FlashDisk {
     param(
         [string]$ImgFile,
         [int]$TargetDiskNum,
+        [string]$ExpectedUniqueId = "",
+        [int64]$ExpectedSizeBytes = 0,
         [scriptblock]$Log,
         [scriptblock]$Progress
     )
+    # Mandatory TOCTOU safety re-check BEFORE either flash engine touches the disk
+    [void](Assert-TargetDiskSafe -TargetDiskNum $TargetDiskNum -ExpectedUniqueId $ExpectedUniqueId -ExpectedSizeBytes $ExpectedSizeBytes)
+
     $imager = Find-RpiImager
     if ($imager) {
         & $Log "Using Raspberry Pi Imager CLI: $imager"
         & $Progress 10 "Flashing via Raspberry Pi Imager (please wait)..."
         $phys = "\\.\PhysicalDrive$TargetDiskNum"
-        $p = Start-Process -FilePath $imager -ArgumentList @("--cli", "--disable-telemetry", "`"$ImgFile`"", "`"$phys`"") -Wait -PassThru -NoNewWindow
+        $p = Start-Process -FilePath $imager -ArgumentList @("--cli", "--disable-telemetry", "--disable-eject", "`"$ImgFile`"", "`"$phys`"") -Wait -PassThru -NoNewWindow
         if ($p.ExitCode -ne 0) {
             throw "rpi-imager.exe exited with code $($p.ExitCode)."
         }
@@ -450,15 +509,9 @@ function Invoke-FlashDisk {
     if ($ext -eq ".xz") {
         $xzTool = Find-XzExtractor
         if (-not $xzTool) {
-            throw "Cannot decompress .img.xz without Raspberry Pi Imager, 7-Zip, Git xz.exe, or Python. Click 'Install Raspberry Pi Imager (winget)' or provide an uncompressed .img file."
+            throw "Cannot decompress .img.xz without Raspberry Pi Imager, 7-Zip, Git xz.exe, or Python with lzma. Click 'Install Raspberry Pi Imager (winget)' or provide an uncompressed .img file."
         }
         & $Log "Decompressing .img.xz stream via $($xzTool.Type): $($xzTool.Path)"
-    }
-
-    # Safety re-check before wiping
-    $safe = Get-SafeRemovableDisks | Where-Object { $_.Number -eq $TargetDiskNum } | Select-Object -First 1
-    if (-not $safe) {
-        throw "Disk $TargetDiskNum is not a safe removable drive. Aborting."
     }
 
     # Clean old partitions with diskpart FIRST (without holding volume locks)
@@ -590,9 +643,12 @@ function Write-Utf8NoBomLf {
 function Inject-BootfsPayload {
     param(
         [int]$TargetDiskNum,
+        [string]$ExpectedUniqueId = "",
+        [int64]$ExpectedSizeBytes = 0,
         [scriptblock]$Log,
         [scriptblock]$Progress
     )
+    [void](Assert-TargetDiskSafe -TargetDiskNum $TargetDiskNum -ExpectedUniqueId $ExpectedUniqueId -ExpectedSizeBytes $ExpectedSizeBytes)
     & $Progress 10 "Waiting for bootfs partition to mount..."
     $bootLetter = $null
     for ($i = 0; $i -lt 15; $i++) {
@@ -902,6 +958,15 @@ $btnFlash.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing
 $form.Controls.Add($btnFlash)
 
 $script:DiskList = @()
+$script:IsFlashing = $false
+
+$form.Add_FormClosing({
+    param($sender, $e)
+    if ($script:IsFlashing) {
+        $e.Cancel = $true
+        [System.Windows.Forms.MessageBox]::Show("Please wait for the SD card write operation to finish before closing.", "Operation in Progress", "OK", "Warning") | Out-Null
+    }
+})
 
 function Append-Log {
     param([string]$Msg)
@@ -920,18 +985,36 @@ function Set-UiProgress {
 function Refresh-Disks {
     $cmbDisk.Items.Clear()
     $script:DiskList = @(Get-SafeRemovableDisks)
-    foreach ($d in $script:DiskList) {
+    $autoIdx = -1
+    for ($i = 0; $i -lt $script:DiskList.Count; $i++) {
+        $d = $script:DiskList[$i]
         [void]$cmbDisk.Items.Add($d.Label)
+        if ($autoIdx -lt 0 -and $d.SizeBytes -le 256GB) {
+            $autoIdx = $i
+        }
     }
     if ($cmbDisk.Items.Count -gt 0) {
-        $cmbDisk.SelectedIndex = 0
-        $btnFlash.Enabled = $true
+        if ($autoIdx -ge 0) {
+            $cmbDisk.SelectedIndex = $autoIdx
+            $btnFlash.Enabled = $true
+        } else {
+            [void]$cmbDisk.Items.Insert(0, "(Only >256 GB USB drives detected - select manually to confirm)")
+            $cmbDisk.SelectedIndex = 0
+            $btnFlash.Enabled = $false
+        }
     } else {
         [void]$cmbDisk.Items.Add("(No removable SD cards found - insert card and click Refresh)")
         $cmbDisk.SelectedIndex = 0
         $btnFlash.Enabled = $false
     }
 }
+
+$cmbDisk.Add_SelectedIndexChanged({
+    if ($script:DiskList.Count -gt 0 -and $cmbDisk.SelectedIndex -ge 0) {
+        $txt = [string]$cmbDisk.SelectedItem
+        $btnFlash.Enabled = ($txt -notmatch "^\(")
+    }
+})
 
 $btnRefresh.Add_Click({ Refresh-Disks })
 
@@ -967,7 +1050,12 @@ $btnImager.Add_Click({
 
 $btnFlash.Add_Click({
     if ($script:DiskList.Count -eq 0 -or $cmbDisk.SelectedIndex -lt 0) { return }
-    $target = $script:DiskList[$cmbDisk.SelectedIndex]
+    $selText = [string]$cmbDisk.SelectedItem
+    if ($selText -match "^\(") { return }
+    $offset = if ($cmbDisk.Items.Count -gt $script:DiskList.Count) { 1 } else { 0 }
+    $listIdx = $cmbDisk.SelectedIndex - $offset
+    if ($listIdx -lt 0 -or $listIdx -ge $script:DiskList.Count) { return }
+    $target = $script:DiskList[$listIdx]
     $cfgOnly = $chkConfigOnly.Checked
 
     if (-not $cfgOnly) {
@@ -978,6 +1066,7 @@ $btnFlash.Add_Click({
         if ($ans -ne "Yes") { return }
     }
 
+    $script:IsFlashing = $true
     $btnFlash.Enabled = $false
     $btnRefresh.Enabled = $false
     $btnImager.Enabled = $false
@@ -991,22 +1080,31 @@ $btnFlash.Add_Click({
                 $flavor = if ($rbTrixie.Checked) { "trixie" } else { "bookworm" }
                 $img = Ensure-OsImageDownloaded -Flavor $flavor -Log ${function:Append-Log} -Progress ${function:Set-UiProgress}
             }
-            Invoke-FlashDisk -ImgFile $img -TargetDiskNum $target.Number -Log ${function:Append-Log} -Progress ${function:Set-UiProgress}
+            Invoke-FlashDisk -ImgFile $img -TargetDiskNum $target.Number -ExpectedUniqueId $target.UniqueId -ExpectedSizeBytes $target.SizeBytes -Log ${function:Append-Log} -Progress ${function:Set-UiProgress}
         }
-        Inject-BootfsPayload -TargetDiskNum $target.Number -Log ${function:Append-Log} -Progress ${function:Set-UiProgress}
+        Inject-BootfsPayload -TargetDiskNum $target.Number -ExpectedUniqueId $target.UniqueId -ExpectedSizeBytes $target.SizeBytes -Log ${function:Append-Log} -Progress ${function:Set-UiProgress}
         Append-Log "SUCCESS! Insert the SD card into the Raspberry Pi and power it on."
         Append-Log "First boot runs automatically (2-5 minutes) and registers with OnDeck."
-        [System.Windows.Forms.MessageBox]::Show(
-            "SD card is ready for $($Meta.name)!`r`n`r`nInsert it into the Raspberry Pi and power it on. First boot takes ~2-5 minutes, installs Chromium kiosk + SNMP + OnDeck agent, and connects automatically.",
+        $cleanAns = [System.Windows.Forms.MessageBox]::Show(
+            "SD card is ready for $($Meta.name)!`r`n`r`nInsert it into the Raspberry Pi and power it on. First boot takes ~2-5 minutes.`r`n`r`nDelete sensitive provisioning files in payload\bootfs\ now? (Recommended)",
             "OnDeck Provisioning Complete",
-            "OK",
+            "YesNo",
             "Information"
-        ) | Out-Null
+        )
+        if ($cleanAns -eq "Yes") {
+            try {
+                Remove-Item -Path $BootfsPayload -Recurse -Force -ErrorAction Stop
+                Append-Log "Removed payload\bootfs\ sensitive files."
+            } catch {
+                Append-Log "Note: Could not remove payload\bootfs\: $($_.Exception.Message)"
+            }
+        }
     } catch {
         Append-Log "ERROR: $($_.Exception.Message)"
         Set-UiProgress 0 "Failed - see log above."
         [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Provisioning Error", "OK", "Error") | Out-Null
     } finally {
+        $script:IsFlashing = $false
         $btnRefresh.Enabled = $true
         if (-not (Find-RpiImager)) { $btnImager.Enabled = $true }
         Refresh-Disks

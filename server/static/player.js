@@ -2,12 +2,120 @@
   const pathParts = window.location.pathname.split("/").filter(Boolean);
   const params = new URLSearchParams(window.location.search);
   const screenId = params.get("screen_id") || pathParts[pathParts.length - 1] || "default";
-  const manifestUrl = params.get("manifest_url") || `/api/player/${encodeURIComponent(screenId)}/manifest`;
-  const atParam = params.get("at");
   const isLocalKiosk = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
-  const isPreview = params.get("preview") === "1" || (!isLocalKiosk && pathParts[0] === "player");
+  const localToken = isLocalKiosk ? (params.get("local_token") || "") : "";
+  const rawManifestUrl = params.get("manifest_url") || "";
+  const manifestUrl = (isLocalKiosk && rawManifestUrl === "/local/manifest")
+    ? "/local/manifest"
+    : `/api/player/${encodeURIComponent(screenId)}/manifest`;
+  const atParam = params.get("at");
+  const isPreview = params.get("preview") === "1" || Boolean(atParam);
 
   if (isPreview) document.body.classList.add("preview-mode");
+
+  function localPostHeaders() {
+    const h = { "Content-Type": "application/json" };
+    if (localToken) h["X-OnDeck-Local-Token"] = localToken;
+    return h;
+  }
+
+  function safeHttpUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      const u = new URL(s, window.location.origin);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        if (/^https?:\/\//i.test(s) || (s.startsWith("/") && !s.startsWith("//"))) return u.href;
+      }
+    } catch {}
+    return "";
+  }
+
+  const _ALLOWED_TAGS = new Set([
+    "B","STRONG","I","EM","U","S","STRIKE","DEL","BR","P","DIV","SPAN","FONT",
+    "UL","OL","LI","H1","H2","H3","H4","H5","H6","TABLE","THEAD","TBODY","TFOOT",
+    "TR","TD","TH","SUB","SUP","HR","A",
+  ]);
+  const _DROP_TAGS = new Set([
+    "SCRIPT","STYLE","IFRAME","SVG","MATH","OBJECT","EMBED","TEMPLATE","FORM",
+    "INPUT","BUTTON","TEXTAREA","SELECT","OPTION","META","LINK","BASE","NOSCRIPT",
+    "TITLE","HEAD","APPLET","FRAME","FRAMESET","AUDIO","VIDEO","SOURCE","TRACK","CANVAS","PORTAL",
+  ]);
+  const _ALLOWED_CSS = new Set([
+    "font-family","font-size","font-weight","font-style","text-decoration","color",
+    "background-color","line-height","letter-spacing","text-align","direction",
+    "text-shadow","border","border-top","border-right","border-bottom","border-left",
+    "border-color","border-style","border-width","border-radius","padding","padding-top",
+    "padding-right","padding-bottom","padding-left","margin","margin-top","margin-right",
+    "margin-bottom","margin-left","opacity","pointer-events","height","width","min-height",
+    "max-width","vertical-align","white-space","word-break","overflow-wrap",
+  ]);
+  const _UNSAFE_CSS_RE = /(url\s*\(|expression\s*\(|@import|javascript:|vbscript:|data:|behavior\s*:|-moz-binding|[{}\\])/i;
+
+  function applyAllowedCss(el, raw) {
+    if (!raw || typeof raw !== "string" || raw.includes("{") || raw.includes("}")) return;
+    for (const pair of raw.split(";")) {
+      const idx = pair.indexOf(":");
+      if (idx < 0) continue;
+      const k = pair.slice(0, idx).trim().toLowerCase();
+      const v = pair.slice(idx + 1).replace(/[\x00-\x1f\x7f]/g, "").trim();
+      if (!k || !v || !_ALLOWED_CSS.has(k) || _UNSAFE_CSS_RE.test(v)) continue;
+      if (v.includes('"') && k !== "font-family") continue;
+      el.style.setProperty(k, v);
+    }
+  }
+
+  function sanitizeHtml(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const doc = new DOMParser().parseFromString(`<body>${raw}</body>`, "text/html");
+    const walk = (node) => {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 1) {
+          const tag = child.tagName.toUpperCase();
+          if (_DROP_TAGS.has(tag)) { child.remove(); continue; }
+          if (!_ALLOWED_TAGS.has(tag)) {
+            const frag = doc.createDocumentFragment();
+            walk(child);
+            while (child.firstChild) frag.appendChild(child.firstChild);
+            child.replaceWith(frag);
+            continue;
+          }
+          for (const attr of Array.from(child.attributes)) {
+            const k = attr.name.toLowerCase();
+            if (k.startsWith("on")) { child.removeAttribute(attr.name); continue; }
+            if (k === "style") {
+              const tmp = doc.createElement("span");
+              applyAllowedCss(tmp, attr.value);
+              const cleaned = tmp.getAttribute("style") || "";
+              if (cleaned) child.setAttribute("style", cleaned); else child.removeAttribute("style");
+              continue;
+            }
+            if (tag === "A" && k === "href") {
+              const u = safeHttpUrl(attr.value);
+              if (u) child.setAttribute("href", u); else child.removeAttribute("href");
+              continue;
+            }
+            if (tag === "FONT" && ["color","face","size"].includes(k)) {
+              if (_UNSAFE_CSS_RE.test(attr.value)) child.removeAttribute(attr.name);
+              continue;
+            }
+            if ((tag === "TD" || tag === "TH") && ["colspan","rowspan","align","valign"].includes(k)) {
+              if ((k === "colspan" || k === "rowspan") && !/^\d+$/.test(attr.value)) child.removeAttribute(attr.name);
+              continue;
+            }
+            if (tag === "TABLE" && ["border","cellpadding","cellspacing","align"].includes(k)) continue;
+            if (["dir","lang","title"].includes(k)) continue;
+            child.removeAttribute(attr.name);
+          }
+          walk(child);
+        } else if (child.nodeType === 8) {
+          child.remove();
+        }
+      }
+    };
+    walk(doc.body);
+    return doc.body.innerHTML;
+  }
 
   const stage = document.getElementById("stage");
   const canvas = document.getElementById("canvas");
@@ -43,8 +151,8 @@
     });
   }
 
-  let activeTimers = [];
-  let activeIntervals = [];
+  let activeTimers = new Set();
+  let activeIntervals = new Set();
   let manifestGen = 0;
   let hwCaps = { hw_video: null };
   let lastManifestKey = null;
@@ -52,16 +160,47 @@
   let currentShow = null;
   let loadedUiVersion = null;
   let ws = null;
+  let wsRetryMs = 2000;
   let pollTimer = null;
+  let refreshInFlight = null;
   let resumeChecked = false;
+
+  function schedTimeout(fn, ms) {
+    const id = setTimeout(() => {
+      activeTimers.delete(id);
+      fn();
+    }, ms);
+    activeTimers.add(id);
+    return id;
+  }
+
+  function schedInterval(fn, ms) {
+    const id = setInterval(fn, ms);
+    activeIntervals.add(id);
+    return id;
+  }
+
+  function cancelTimeout(id) {
+    if (id !== null && id !== undefined) {
+      clearTimeout(id);
+      activeTimers.delete(id);
+    }
+  }
+
+  function cancelInterval(id) {
+    if (id !== null && id !== undefined) {
+      clearInterval(id);
+      activeIntervals.delete(id);
+    }
+  }
 
   window.addEventListener("resize", () => applyCanvasScaling(currentShow));
 
   function clearTimers() {
     activeTimers.forEach(t => clearTimeout(t));
-    activeTimers = [];
+    activeTimers.clear();
     activeIntervals.forEach(i => clearInterval(i));
-    activeIntervals = [];
+    activeIntervals.clear();
   }
 
   function releaseVideos(root) {
@@ -127,7 +266,7 @@
   async function stopHwVideo() {
     if (!hwCaps.hw_video) return;
     try {
-      await fetch("/local/hwstop", { method: "POST" });
+      await fetch("/local/hwstop", { method: "POST", headers: localPostHeaders(), body: "{}" });
     } catch {}
   }
 
@@ -169,17 +308,17 @@
   }
 
   function manifestSignature(m) {
+    if (m && m.manifest_version) return String(m.manifest_version);
     return JSON.stringify({
       mode: m.mode,
-      alert: m.alert ? { id: m.alert.id, url: m.alert.url } : null,
-      show: m.show ? m.show.id : null,
+      alert: m.alert ? { id: m.alert.id, url: m.alert.url, ent: m.alert.enter_transition, ext: m.alert.exit_transition } : null,
+      show: m.show ? { id: m.show.id, cw: m.show.canvas_width, ch: m.show.canvas_height, bg: m.show.background_color } : null,
       regions: (m.regions || []).map(r => ({
-        kind: r.kind,
-        url: r.url,
-        pl: r.playlist_id,
-        tr: r.transition || null,
-        items: (r.items || []).map(i => `${i.media_id}:${i.duration}:${i.url}`),
-        html_len: r.html ? r.html.length : 0,
+        kind: r.kind, url: r.url, pl: r.playlist_id, tr: r.transition || null,
+        left: r.left, top: r.top, width: r.width, height: r.height, z: r.zindex,
+        op: r.opacity, tp: r.transparent, fit: r.fit, sh: r.shuffle, mu: r.mute,
+        css: r.css || "", fonts: r.fonts || [], html: r.html || "",
+        items: (r.items || []).map(i => `${i.media_id}:${i.duration}:${i.url}:${i.sha256 || ""}`),
       })),
     });
   }
@@ -218,12 +357,16 @@
     let startupTimer = null;
     let stallInterval = null;
     let transitionTimer = null;
+    let fbTimer = null;
+    let outgoingLayer = null;
 
     function clearItemTimer() {
-      if (itemTimer) { clearTimeout(itemTimer); itemTimer = null; }
-      if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
-      if (stallInterval) { clearInterval(stallInterval); stallInterval = null; }
-      if (transitionTimer) { clearTimeout(transitionTimer); transitionTimer = null; }
+      cancelTimeout(itemTimer); itemTimer = null;
+      cancelTimeout(startupTimer); startupTimer = null;
+      cancelInterval(stallInterval); stallInterval = null;
+      cancelTimeout(transitionTimer); transitionTimer = null;
+      cancelTimeout(fbTimer); fbTimer = null;
+      if (outgoingLayer) { destroyLayer(outgoingLayer); outgoingLayer = null; }
     }
 
     function destroyLayer(layer) {
@@ -271,12 +414,14 @@
       // Dip to black: finish outgoing BEFORE mounting incoming (max 1 HW decoder ever)
       if (tType === "dip_to_black") {
         const half = Math.max(120, Math.round(tMs / 2));
+        outgoingLayer = prev;
         prev.style.transition = `opacity ${half}ms ease`;
         prev.style.opacity = "0";
-        transitionTimer = setTimeout(() => {
+        transitionTimer = schedTimeout(() => {
           transitionTimer = null;
           if (myGen !== manifestGen) return;
           destroyLayer(prev);
+          if (outgoingLayer === prev) outgoingLayer = null;
           const layer = makeLayer(2);
           layer.style.opacity = "0";
           container.appendChild(layer);
@@ -290,11 +435,11 @@
           revealEnterCurtain();
           if (onReady) onReady(layer, mediaEl);
         }, half + 20);
-        activeTimers.push(transitionTimer);
         return;
       }
 
       // Overlapping transition: mount incoming above outgoing, animate once ready, then release outgoing
+      outgoingLayer = prev;
       prev.style.zIndex = "1";
       const layer = makeLayer(2);
       if (tType === "fade") {
@@ -316,6 +461,7 @@
       const runEnter = () => {
         if (animated || myGen !== manifestGen) return;
         animated = true;
+        cancelTimeout(fbTimer); fbTimer = null;
         layer.getBoundingClientRect();
         layer.style.transition = `opacity ${tMs}ms ease, transform ${tMs}ms ease`;
         if (tType === "fade") {
@@ -329,12 +475,12 @@
           layer.style.transform = "scale(1)";
         }
         revealEnterCurtain();
-        transitionTimer = setTimeout(() => {
+        transitionTimer = schedTimeout(() => {
           transitionTimer = null;
           if (myGen !== manifestGen) return;
           destroyLayer(prev);
+          if (outgoingLayer === prev) outgoingLayer = null;
         }, tMs + 60);
-        activeTimers.push(transitionTimer);
       };
 
       const mediaEl = buildFn(layer, runEnter);
@@ -348,8 +494,7 @@
         requestAnimationFrame(runEnter);
       }
       // Safety fallback so a slow load/decode never freezes the outgoing layer on screen
-      const fbTimer = setTimeout(runEnter, isVideo ? 1200 : 400);
-      activeTimers.push(fbTimer);
+      fbTimer = schedTimeout(runEnter, isVideo ? 1200 : 400);
       if (onReady) onReady(layer, mediaEl);
     }
 
@@ -371,26 +516,29 @@
       };
 
       vid.addEventListener("ended", () => {
-        if (items.length > 1) advanceOnce();
+        if (items.length > 1) {
+          advanceOnce();
+        } else if (item.duration > 0) {
+          clearItemTimer();
+          showNext();
+        }
       });
       vid.addEventListener("error", () => {
         clearItemTimer();
-        itemTimer = setTimeout(recover, 1500);
-        activeTimers.push(itemTimer);
+        itemTimer = schedTimeout(recover, 1500);
       });
       vid.addEventListener("playing", () => {
         if (myGen !== manifestGen) return;
         startedPlaying = true;
         if (onFirstPlay) onFirstPlay();
-        if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
-        if (item.duration > 0 && items.length > 1 && !itemTimer) {
-          itemTimer = setTimeout(advanceOnce, item.duration * 1000);
-          activeTimers.push(itemTimer);
+        if (startupTimer) { cancelTimeout(startupTimer); startupTimer = null; }
+        if (item.duration > 0 && !itemTimer) {
+          itemTimer = schedTimeout(advanceOnce, item.duration * 1000);
         }
         if (!stallInterval) {
           lastTime = vid.currentTime;
           stallChecks = 0;
-          stallInterval = setInterval(() => {
+          stallInterval = schedInterval(() => {
             if (myGen !== manifestGen) { clearItemTimer(); return; }
             if (vid.ended) return;
             const cur = vid.currentTime;
@@ -402,29 +550,31 @@
               stallChecks = 0;
             }
           }, 4000);
-          activeIntervals.push(stallInterval);
         }
       });
 
-      startupTimer = setTimeout(() => {
+      startupTimer = schedTimeout(() => {
         if (myGen !== manifestGen) return;
         if (!startedPlaying && vid.currentTime === 0 && vid.readyState < 2) {
           recover();
         }
       }, 8000);
-      activeTimers.push(startupTimer);
 
       const p = vid.play();
       if (p && typeof p.catch === "function") {
         p.catch((err) => {
           if (myGen !== manifestGen) return;
           if (err && err.name === "AbortError") return;
+          if (err && err.name === "NotAllowedError" && !vid.muted) {
+            vid.muted = true;
+            vid.play().catch(() => {});
+            return;
+          }
           if (vid.paused) {
             clearItemTimer();
-            itemTimer = setTimeout(() => {
+            itemTimer = schedTimeout(() => {
               if (myGen === manifestGen && vid.paused) recover();
             }, 3000);
-            activeTimers.push(itemTimer);
           }
         });
       }
@@ -446,16 +596,24 @@
       };
 
       if (item.type === "url") {
+        const safeUrl = safeHttpUrl(item.url);
+        if (!safeUrl) {
+          if (items.length > 1) itemTimer = schedTimeout(advanceOnce, 1000);
+          revealEnterCurtain();
+          return;
+        }
         const durSec = item.duration > 0 ? item.duration : 15;
         if (isLocalKiosk && !isPreview && isFullScreenSinglePlaylist) {
           await stopHwVideo();
+          if (myGen !== manifestGen) return;
           await runStageExitTransition(transition);
+          if (myGen !== manifestGen) return;
           try {
             const resp = await fetch("/local/play-url", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: localPostHeaders(),
               body: JSON.stringify({
-                url: item.url,
+                url: safeUrl,
                 duration: durSec,
                 transition,
                 resume: { sig: lastManifestKey, order, next_idx: idx },
@@ -467,24 +625,25 @@
               if (data && data.status === "ok") return; // agent.py will navigate back when done
             }
           } catch {}
+          if (myGen !== manifestGen) return;
           // Fallback: restore stage and advance so playlist never freezes
           if (stage) { stage.style.transition = "none"; stage.style.transform = "none"; }
           if (curtain) { curtain.style.transition = "none"; curtain.style.opacity = "0"; }
-          itemTimer = setTimeout(advanceOnce, 1500);
-          activeTimers.push(itemTimer);
+          itemTimer = schedTimeout(advanceOnce, 1500);
           return;
         }
 
         mountWithTransition((layer) => {
           const iframe = document.createElement("iframe");
-          iframe.src = item.url;
+          iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+          iframe.setAttribute("referrerpolicy", "no-referrer");
+          iframe.src = safeUrl;
           iframe.allow = "autoplay; fullscreen";
           layer.appendChild(iframe);
           return iframe;
         }, false);
         if (items.length > 1) {
-          itemTimer = setTimeout(advanceOnce, durSec * 1000);
-          activeTimers.push(itemTimer);
+          itemTimer = schedTimeout(advanceOnce, durSec * 1000);
         }
         return;
       }
@@ -495,12 +654,25 @@
           const img = document.createElement("img");
           img.src = item.url;
           img.style.objectFit = objFit;
+          img.addEventListener("error", () => {
+            if (myGen !== manifestGen) return;
+            if (items.length > 1) {
+              clearItemTimer();
+              itemTimer = schedTimeout(advanceOnce, 1500);
+            } else {
+              schedTimeout(() => {
+                if (myGen === manifestGen) {
+                  const sep = String(item.url).includes("?") ? "&" : "?";
+                  img.src = `${item.url}${sep}_r=${Date.now()}`;
+                }
+              }, 10000);
+            }
+          }, { once: true });
           layer.appendChild(img);
           return img;
         }, false);
         if (items.length > 1) {
-          itemTimer = setTimeout(advanceOnce, durSec * 1000);
-          activeTimers.push(itemTimer);
+          itemTimer = schedTimeout(advanceOnce, durSec * 1000);
         }
         return;
       }
@@ -512,7 +684,7 @@
           try {
             const resp = await fetch("/local/hwplay", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: localPostHeaders(),
               body: JSON.stringify({
                 local_path: item.local_path,
                 duration: item.duration > 0 ? item.duration : -1,
@@ -527,6 +699,7 @@
               if (res.status === "stopped") return;
               if (res.status !== "error") {
                 if (items.length > 1) advanceOnce();
+                else if (item.duration > 0) showNext();
                 return;
               }
             }
@@ -540,7 +713,7 @@
           vid.preload = "auto";
           vid.src = item.url;
           vid.playsInline = true;
-          vid.muted = true; // Autoplay-safe in Chromium kiosk
+          vid.muted = region.mute !== undefined ? Boolean(region.mute) : true;
           vid.style.objectFit = objFit;
           vid.loop = items.length === 1 && !(item.duration > 0);
           layer.appendChild(vid);
@@ -577,7 +750,7 @@
     start();
   }
 
-  async function renderManifest(manifest) {
+  async function renderManifest(manifest, sig) {
     const screenName = manifest.screen ? manifest.screen.name : screenId;
     const label = manifest.mode === "alert"
       ? `ALERT: ${manifest.alert?.headline || ""}`
@@ -585,13 +758,18 @@
 
     if (isLocalKiosk && !isPreview && isStandaloneUrlManifest(manifest)) {
       hud.textContent = `${screenName} · ${label}`;
-      fetch("/local/sync", { method: "POST" }).catch(() => {});
+      try {
+        const resp = await fetch("/local/sync", { method: "POST", headers: localPostHeaders(), body: "{}" });
+        if (resp.ok && sig) lastManifestKey = sig;
+      } catch {}
       return;
     }
 
-    manifestGen++;
+    const myGen = ++manifestGen;
+    if (sig) lastManifestKey = sig;
     clearTimers();
     await stopHwVideo();
+    if (myGen !== manifestGen) return;
     if (stage) { stage.style.transition = "none"; stage.style.transform = "none"; }
     releaseVideos(canvas);
     canvas.innerHTML = "";
@@ -602,7 +780,10 @@
     hud.textContent = `${screenName} · ${label}`;
 
     if (!manifest.regions || !manifest.regions.length) {
-      canvas.innerHTML = `<div id="empty">No scheduled content for ${screenName}</div>`;
+      const empty = document.createElement("div");
+      empty.id = "empty";
+      empty.textContent = `No scheduled content for ${screenName}`;
+      canvas.appendChild(empty);
       revealEnterCurtain();
       return;
     }
@@ -632,16 +813,20 @@
       }
 
       if (r.kind === "url") {
-        const iframe = document.createElement("iframe");
-        iframe.src = r.url;
-        iframe.allow = "autoplay; fullscreen";
-        el.appendChild(iframe);
+        const safeUrl = safeHttpUrl(r.url);
+        if (safeUrl) {
+          const iframe = document.createElement("iframe");
+          iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+          iframe.setAttribute("referrerpolicy", "no-referrer");
+          iframe.src = safeUrl;
+          iframe.allow = "autoplay; fullscreen";
+          el.appendChild(iframe);
+        }
         revealEnterCurtain();
       } else if (r.kind === "html") {
         el.classList.add("html-region");
-        const fontFamily = (r.fonts && r.fonts[0]) ? r.fonts[0] : "Georgia";
+        const fontFamily = (r.fonts && r.fonts[0]) ? String(r.fonts[0]).replace(/["\\]/g, "") : "Georgia";
         const isHeader = (r.height || 0) <= 160;
-        // Fallback defaults on outer wrapper; inline declarations in r.css override cleanly on inner
         el.style.fontFamily = `"${fontFamily}", Georgia, serif`;
         el.style.fontSize = isHeader ? "72px" : "44px";
         el.style.fontWeight = isHeader ? "700" : "400";
@@ -650,75 +835,95 @@
         el.style.textShadow = "0 2px 10px rgba(0,0,0,0.65)";
         const inner = document.createElement("div");
         inner.style.cssText = "width:100%;height:100%;box-sizing:border-box;";
-        if (r.css) {
-          if (r.css.includes("{")) {
-            const styleTag = document.createElement("style");
-            styleTag.textContent = r.css;
-            el.appendChild(styleTag);
-          } else {
-            inner.style.cssText = `width:100%;height:100%;box-sizing:border-box;${r.css}`;
-          }
-        }
-        inner.innerHTML = r.html || "";
+        if (r.css) applyAllowedCss(inner, r.css);
+        inner.innerHTML = sanitizeHtml(r.html || "");
         el.appendChild(inner);
       } else if (r.kind === "playlist") {
         playPlaylistRegion(el, r, allowHwVideo, isFullScreenSinglePlaylist);
       }
       canvas.appendChild(el);
     }
+    if (!playlistRegions.length) revealEnterCurtain();
   }
 
-  async function refreshManifest() {
-    try {
-      const url = atParam ? `${manifestUrl}?at=${encodeURIComponent(atParam)}` : manifestUrl;
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const manifest = await res.json();
-      if (!isPreview && manifest.player_ui_version) {
-        if (loadedUiVersion === null) {
-          loadedUiVersion = manifest.player_ui_version;
-        } else if (manifest.player_ui_version !== loadedUiVersion) {
-          await stopHwVideo();
-          window.location.reload();
-          return;
+  function refreshManifest() {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+      try {
+        const url = atParam ? `${manifestUrl}?at=${encodeURIComponent(atParam)}` : manifestUrl;
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const manifest = await res.json();
+        if (!isPreview && manifest.player_ui_version) {
+          if (loadedUiVersion === null) {
+            loadedUiVersion = manifest.player_ui_version;
+          } else if (manifest.player_ui_version !== loadedUiVersion) {
+            await stopHwVideo();
+            window.location.reload();
+            return;
+          }
         }
+        const key = manifestSignature(manifest);
+        if (key !== lastManifestKey) {
+          await renderManifest(manifest, key);
+        }
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = setTimeout(refreshManifest, (manifest.poll_interval_sec || 30) * 1000);
+      } catch (err) {
+        hud.textContent = `offline/retry: ${err.message}`;
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = setTimeout(refreshManifest, 10000);
+      } finally {
+        refreshInFlight = null;
       }
-      const key = manifestSignature(manifest);
-      if (key !== lastManifestKey) {
-        lastManifestKey = key;
-        renderManifest(manifest);
-      }
-      if (pollTimer) clearTimeout(pollTimer);
-      pollTimer = setTimeout(refreshManifest, (manifest.poll_interval_sec || 30) * 1000);
-    } catch (err) {
-      hud.textContent = `offline/retry: ${err.message}`;
-      if (pollTimer) clearTimeout(pollTimer);
-      pollTimer = setTimeout(refreshManifest, 10000);
-    }
+    })();
+    return refreshInFlight;
+  }
+
+  function resolveWsUrl() {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const fallback = `${proto}//${window.location.host}/ws/player/${encodeURIComponent(screenId)}`;
+    if (!isLocalKiosk) return fallback;
+    const raw = params.get("ws_url");
+    if (!raw) return fallback;
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "ws:" || u.protocol === "wss:") return u.href;
+    } catch {}
+    return fallback;
   }
 
   function connectWS() {
     if (atParam) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsBase = params.get("ws_url") || `${proto}//${window.location.host}/ws/player/${encodeURIComponent(screenId)}`;
+    const wsBase = resolveWsUrl();
     try {
       ws = new WebSocket(wsBase);
+      ws.onopen = () => {
+        wsRetryMs = 2000;
+        refreshManifest();
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "refresh" || msg.type === "alert") {
             if (isLocalKiosk && !isPreview) {
-              fetch("/local/sync", { method: "POST" }).catch(() => {}).finally(() => refreshManifest());
+              fetch("/local/sync", { method: "POST", headers: localPostHeaders(), body: "{}" }).catch(() => {}).finally(() => refreshManifest());
             } else {
               refreshManifest();
             }
           }
         } catch {}
       };
-      ws.onclose = () => { setTimeout(connectWS, 5000); };
+      ws.onclose = () => {
+        const wait = wsRetryMs;
+        wsRetryMs = Math.min(30000, wsRetryMs * 2);
+        setTimeout(connectWS, wait);
+      };
       ws.onerror = () => { try { ws.close(); } catch {} };
     } catch {
-      setTimeout(connectWS, 5000);
+      const wait = wsRetryMs;
+      wsRetryMs = Math.min(30000, wsRetryMs * 2);
+      setTimeout(connectWS, wait);
     }
   }
 

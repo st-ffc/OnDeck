@@ -16,10 +16,28 @@ spec:
         app: ondeck
     spec:
       enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: fix-data-perms
+          image: ghcr.io/your-org/ondeck:latest
+          imagePullPolicy: Always
+          command: ["sh", "-c", "chown 1000:1000 /data && mkdir -p /data/media/videos /data/media/images /data/thumbs && chown -R 1000:1000 /data/media /data/thumbs"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: data
+              mountPath: /data
       containers:
         - name: ondeck
           image: ghcr.io/your-org/ondeck:latest
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           ports:
             - containerPort: 8080
           env:
@@ -48,7 +66,7 @@ spec:
                   key: api-token
                   optional: false
             - name: ONDECK_AUTH_ENABLED
-              value: "false"
+              value: "true"
             - name: ONDECK_SESSION_SECRET
               valueFrom:
                 secretKeyRef:
@@ -64,6 +82,10 @@ spec:
             #   value: "DC=ad,DC=example,DC=com"
             # - name: AD_CA_FILE
             #   value: "/etc/ondeck/ad-ca.pem"
+            # - name: ONDECK_TRUSTED_PROXIES
+            #   value: "10.42.0.0/16"
+            # - name: ONDECK_REQUIRE_PLAYER_TOKEN
+            #   value: "false"
             # - name: ONDECK_JUMP_HOST
             #   value: "ops@jumphost.example.com"
             # - name: ONDECK_ADMIN_SSH_PUBKEY

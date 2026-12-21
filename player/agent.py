@@ -10,8 +10,10 @@ Features:
 - Launches/supervises Xorg on vt3 + Chromium kiosk pointed at the local player UI
 """
 
+import ast
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import logging
@@ -31,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.2.0"
+AGENT_VERSION = "1.3.0"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 logging.basicConfig(
@@ -53,7 +55,9 @@ def load_config(path):
         "sync_interval_sec": 30,
         "heartbeat_interval_sec": 30,
         "auto_update": True,
+        "allow_insecure_updates": False,
         "update_check_interval_sec": 300,
+        "device_token": "",
         "agent_path": os.path.realpath(__file__),
         "switch_path": "/usr/local/bin/ondeck-switch",
         "launch_kiosk": True,
@@ -92,15 +96,51 @@ def _mute_alsa_audio():
         pass
 
 
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("1.1.1.1", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return None
+def _atomic_write_bytes(path, data, mode=None):
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _auth_headers(cfg, extra=None):
+    hdrs = {"User-Agent": "ondeck-agent/" + AGENT_VERSION}
+    tok = str(cfg.get("device_token") or "").strip()
+    if tok:
+        hdrs["X-OnDeck-Device-Token"] = tok
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
+def get_local_ip(server_url=None):
+    targets = []
+    if server_url:
+        try:
+            parsed = urllib.parse.urlparse(server_url)
+            if parsed.hostname:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                targets.append((parsed.hostname, port))
+        except Exception:
+            pass
+    targets.append(("1.1.1.1", 80))
+    for host, port in targets:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.connect((host, port))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except Exception:
+            continue
+    return None
 
 
 def get_uptime_sec():
@@ -123,9 +163,10 @@ def sha256_file(path):
 
 
 class SelfUpdater(object):
-    """Downloads, verifies (SHA-256 + syntax + import), and atomically applies agent updates."""
+    """Downloads, verifies (HTTPS + SHA-256 + AST parse), and atomically applies agent updates."""
 
     FAILURE_COOLDOWN_SEC = 600
+    MAX_BOOT_CRASHES = 3
 
     def __init__(self, cfg, agent_path=None, switch_path=None, jitter=True):
         self.cfg = cfg
@@ -135,11 +176,59 @@ class SelfUpdater(object):
         self.cache_dir = cfg["cache_dir"]
         self.jitter = jitter
         self.state_file = os.path.join(self.cache_dir, "update_state.json")
+        self.boot_file = os.path.join(self.cache_dir, "boot_health.json")
         self.failed_hashes = self._load_failed_hashes()
         try:
             self.local_agent_sha = sha256_file(self.agent_path)
         except Exception:
             self.local_agent_sha = ""
+
+    def _updates_transport_allowed(self):
+        parsed = urllib.parse.urlparse(self.server_url)
+        if parsed.scheme.lower() == "https":
+            return True
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            return True
+        if bool(self.cfg.get("allow_insecure_updates", False)):
+            return True
+        return False
+
+    def record_boot_and_check_rollback(self):
+        """Track consecutive fast restarts after auto-update and roll back to .bak if needed."""
+        bak = self.agent_path + ".bak"
+        count = 0
+        try:
+            if os.path.isfile(self.boot_file):
+                with open(self.boot_file, "r") as f:
+                    data = json.load(f)
+                count = int(data.get("crash_count", 0))
+        except Exception:
+            count = 0
+        count += 1
+        if count >= self.MAX_BOOT_CRASHES and os.path.isfile(bak):
+            try:
+                log.error("[AUTO-UPDATE] %d consecutive fast crashes detected; rolling back to %s", count, bak)
+                if self.local_agent_sha:
+                    self._mark_failed("ag:" + self.local_agent_sha)
+                with open(bak, "rb") as f:
+                    bak_bytes = f.read()
+                _atomic_write_bytes(self.agent_path, bak_bytes, mode=0o755)
+                self.reset_boot_counter()
+                return True
+            except Exception as exc:
+                log.error("[AUTO-UPDATE] Rollback failed: %s", exc)
+        try:
+            _atomic_write_bytes(self.boot_file, json.dumps({"crash_count": count, "ts": time.time()}).encode("utf-8"))
+        except Exception:
+            pass
+        return False
+
+    def reset_boot_counter(self):
+        try:
+            if os.path.isfile(self.boot_file):
+                _atomic_write_bytes(self.boot_file, json.dumps({"crash_count": 0, "ts": time.time()}).encode("utf-8"))
+        except Exception:
+            pass
 
     def local_build_label(self):
         if self.local_agent_sha:
@@ -158,11 +247,10 @@ class SelfUpdater(object):
 
     def _save_failed_hashes(self):
         try:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            tmp = self.state_file + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump({"failed_hashes": self.failed_hashes}, f)
-            os.replace(tmp, self.state_file)
+            _atomic_write_bytes(
+                self.state_file,
+                json.dumps({"failed_hashes": self.failed_hashes}).encode("utf-8"),
+            )
         except Exception:
             pass
 
@@ -178,15 +266,17 @@ class SelfUpdater(object):
 
     def _fetch_meta(self):
         url = self.server_url + "/api/player/agent/meta"
-        req = urllib.request.Request(url, headers={"User-Agent": "ondeck-agent/" + AGENT_VERSION})
+        req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _download_file(self, filename, dest_tmp):
         url = self.server_url + "/api/player/agent/file/" + urllib.parse.quote(filename)
-        req = urllib.request.Request(url, headers={"User-Agent": "ondeck-agent/" + AGENT_VERSION})
+        req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
         with urllib.request.urlopen(req, timeout=30) as resp, open(dest_tmp, "wb") as out:
             shutil.copyfileobj(resp, out, 64 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
 
     def _update_switch(self, target_sha):
         if not target_sha or not os.path.isfile(self.switch_path):
@@ -245,23 +335,24 @@ class SelfUpdater(object):
             actual_sha = sha256_file(tmp)
             if actual_sha != target_sha:
                 raise ValueError("agent.py SHA-256 mismatch (got %s, expected %s)" % (actual_sha[:8], target_sha[:8]))
+            # Validate syntax & top-level main() definition via AST without executing untrusted code as root
+            with open(tmp, "rb") as f:
+                src = f.read()
+            tree = ast.parse(src, filename="agent.py")
+            has_main = any(isinstance(n, ast.FunctionDef) and n.name == "main" for n in tree.body)
+            if not has_main:
+                raise ValueError("agent.py AST missing top-level def main()")
             p_comp = subprocess.run([sys.executable, "-m", "py_compile", tmp], capture_output=True, timeout=15)
             if p_comp.returncode != 0:
                 raise ValueError("agent.py failed py_compile")
-            chk_code = (
-                "import importlib.machinery, importlib.util, sys; "
-                "l = importlib.machinery.SourceFileLoader('ondeck_chk', sys.argv[1]); "
-                "s = importlib.util.spec_from_loader('ondeck_chk', l); "
-                "m = importlib.util.module_from_spec(s); "
-                "l.exec_module(m); "
-                "assert callable(m.main)"
-            )
-            p_imp = subprocess.run([sys.executable, "-c", chk_code, tmp], capture_output=True, timeout=15)
-            if p_imp.returncode != 0:
-                raise ValueError("agent.py failed import check")
-            shutil.copy2(self.agent_path, self.agent_path + ".bak")
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, self.agent_path)
+            with open(self.agent_path, "rb") as f:
+                _atomic_write_bytes(self.agent_path + ".bak", f.read(), mode=0o755)
+            _atomic_write_bytes(self.agent_path, src, mode=0o755)
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except Exception:
+                pass
             pycache = os.path.join(os.path.dirname(self.agent_path), "__pycache__")
             if os.path.isdir(pycache):
                 shutil.rmtree(pycache, ignore_errors=True)
@@ -284,6 +375,8 @@ class SelfUpdater(object):
     def needs_check(self, hint_meta):
         if not isinstance(hint_meta, dict) or not self.cfg.get("auto_update", True):
             return False
+        if not self._updates_transport_allowed():
+            return False
         ag_sha = (hint_meta.get("agent_sha256") or "").strip()
         sw_sha = (hint_meta.get("switch_sha256") or "").strip()
         if ag_sha and ag_sha != self.local_agent_sha and not self._is_cooled_down("ag:" + ag_sha):
@@ -298,6 +391,9 @@ class SelfUpdater(object):
 
     def check_and_apply(self, hint_meta=None):
         if not self.cfg.get("auto_update", True):
+            return False
+        if not self._updates_transport_allowed():
+            log.warning("[AUTO-UPDATE] Skipping update over non-HTTPS server_url (%s); set allow_insecure_updates=true to override.", self.server_url)
             return False
         meta = hint_meta if (isinstance(hint_meta, dict) and hint_meta.get("agent_sha256")) else None
         if meta is None:
@@ -458,7 +554,7 @@ class HardwareVideoPlayer(object):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                preexec_fn=os.setsid,
+                start_new_session=True,
             )
         except Exception as exc:
             log.error("omxplayer launch failed for %s: %s", local_path, exc)
@@ -554,14 +650,22 @@ def _ws_encode_client_frame(payload_bytes, opcode=0x1):
     return bytes(header) + masked
 
 
+_MAX_WS_MSG_BYTES = 16 * 1024 * 1024
+
+
 class _BufferedSockReader(object):
     def __init__(self, sock, initial=b""):
         self.sock = sock
         self.buf = bytearray(initial)
 
-    def read_exact(self, n):
+    def read_exact(self, n, deadline=None):
         while len(self.buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("WebSocket read timed out")
+                self.sock.settimeout(max(0.1, rem))
+            chunk = self.sock.recv(max(4096, min(65536, n - len(self.buf))))
             if not chunk:
                 raise ConnectionError("WebSocket closed unexpectedly")
             self.buf.extend(chunk)
@@ -570,21 +674,24 @@ class _BufferedSockReader(object):
         return out
 
 
-def _ws_read_frame(reader):
-    """Read one RFC 6455 frame from _BufferedSockReader; return (opcode, payload_bytes)."""
-    b0, b1 = reader.read_exact(2)
+def _ws_read_frame(reader, deadline=None):
+    """Read one RFC 6455 frame from _BufferedSockReader; return (fin, opcode, payload_bytes)."""
+    b0, b1 = reader.read_exact(2, deadline=deadline)
+    fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
     length = b1 & 0x7F
     if length == 126:
-        length = struct.unpack("!H", reader.read_exact(2))[0]
+        length = struct.unpack("!H", reader.read_exact(2, deadline=deadline))[0]
     elif length == 127:
-        length = struct.unpack("!Q", reader.read_exact(8))[0]
-    mask = reader.read_exact(4) if masked else None
-    payload = reader.read_exact(length) if length > 0 else b""
+        length = struct.unpack("!Q", reader.read_exact(8, deadline=deadline))[0]
+    if length > _MAX_WS_MSG_BYTES:
+        raise ValueError("WebSocket frame exceeds 16 MB limit")
+    mask = reader.read_exact(4, deadline=deadline) if masked else None
+    payload = reader.read_exact(length, deadline=deadline) if length > 0 else b""
     if mask is not None:
         payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-    return opcode, payload
+    return fin, opcode, payload
 
 
 VALID_TRANSITIONS = ("none", "fade", "dip_to_black", "slide_left", "slide_right", "slide_up", "zoom")
@@ -846,12 +953,34 @@ def _cdp_send_commands(cdp_port, commands, timeout=4.0):
             sock.sendall(_ws_encode_client_frame(cmd, opcode=0x1))
             deadline = time.monotonic() + timeout
             matched = None
+            frag_opcode = None
+            frag_buf = bytearray()
             while time.monotonic() < deadline:
-                opcode, payload = _ws_read_frame(reader)
+                fin, opcode, payload = _ws_read_frame(reader, deadline=deadline)
                 if opcode == 0x8:
                     return False, "CDP socket closed by peer"
                 if opcode == 0x9:
                     sock.sendall(_ws_encode_client_frame(payload, opcode=0xA))
+                    continue
+                if opcode == 0xA:
+                    continue
+                if opcode == 0x0:
+                    if frag_opcode is None:
+                        continue
+                    frag_buf.extend(payload)
+                    if len(frag_buf) > _MAX_WS_MSG_BYTES:
+                        return False, "CDP message too large"
+                    if not fin:
+                        continue
+                    opcode = frag_opcode
+                    payload = bytes(frag_buf)
+                    frag_opcode = None
+                    frag_buf.clear()
+                elif not fin:
+                    frag_opcode = opcode
+                    frag_buf = bytearray(payload)
+                    if len(frag_buf) > _MAX_WS_MSG_BYTES:
+                        return False, "CDP message too large"
                     continue
                 if opcode != 0x1:
                     continue
@@ -918,6 +1047,9 @@ def cdp_navigate_with_transition(cdp_port, target_url, timeout=4.0, enter_transi
     nav_msg = res[idx_nav] if idx_nav < len(res) else {}
     if nav_msg.get("error"):
         return False, "CDP error: %s" % nav_msg["error"], None
+    nav_err_text = (nav_msg.get("result") or {}).get("errorText")
+    if nav_err_text:
+        return False, "CDP navigate errorText: %s" % nav_err_text, None
     if idx_add is not None and idx_add < len(res):
         add_res = res[idx_add].get("result") or {}
         if add_res.get("identifier"):
@@ -936,13 +1068,18 @@ class AgentState(object):
         self.cfg = cfg
         self.lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self.local_token = os.urandom(16).hex()
         self.manifest = None
+        self._manifest_gen = 0
         self.resume_state = None
         self.current_playing = "initializing"
         self.hw = None
         self.kiosk = None
         self.cache_dir = cfg["cache_dir"]
         os.makedirs(self.cache_dir, exist_ok=True)
+        self.ui_cache_dir = os.path.join(self.cache_dir, "_ui")
+        os.makedirs(self.ui_cache_dir, exist_ok=True)
+        self._hash_memo = {}
         self.manifest_file = os.path.join(self.cache_dir, "manifest.json")
         if os.path.exists(self.manifest_file):
             try:
@@ -951,11 +1088,51 @@ class AgentState(object):
             except Exception:
                 self.manifest = None
 
+    def _sha256_cached(self, path):
+        st = os.stat(path)
+        sig = (st.st_size, st.st_mtime_ns)
+        hit = self._hash_memo.get(path)
+        if hit and hit[0] == sig:
+            return hit[1]
+        digest = sha256_file(path)
+        self._hash_memo[path] = (sig, digest)
+        return digest
+
     def asset_path(self, local_rel):
-        safe = os.path.normpath(local_rel).lstrip("/\\")
-        if safe.startswith(".."):
+        if not isinstance(local_rel, str) or "\x00" in local_rel:
+            raise ValueError("Invalid asset path")
+        norm = os.path.normpath(local_rel.replace("\\", "/")).lstrip("/")
+        if not norm or norm == "." or norm.startswith("..") or "/../" in ("/" + norm):
             raise ValueError("Invalid asset path: %s" % local_rel)
-        return os.path.join(self.cache_dir, safe)
+        root_real = os.path.realpath(self.cache_dir)
+        full_real = os.path.realpath(os.path.join(root_real, norm))
+        if full_real == root_real or not full_real.startswith(root_real + os.sep):
+            raise ValueError("Asset path escapes cache_dir: %s" % local_rel)
+        return full_real
+
+    def _prune_orphaned_cache(self, valid_rels):
+        keep_abs = set()
+        for rel in valid_rels:
+            try:
+                keep_abs.add(self.asset_path(rel))
+            except Exception:
+                continue
+        skip_top = {"_ui", "manifest.json", "update_state.json", "boot_health.json"}
+        for dirpath, dirnames, filenames in os.walk(self.cache_dir):
+            if os.path.realpath(dirpath) == os.path.realpath(self.cache_dir):
+                dirnames[:] = [d for d in dirnames if d not in skip_top]
+            for fn in filenames:
+                if fn in skip_top and os.path.realpath(dirpath) == os.path.realpath(self.cache_dir):
+                    continue
+                if fn.endswith(".tmp"):
+                    continue
+                fp = os.path.realpath(os.path.join(dirpath, fn))
+                if fp not in keep_abs:
+                    try:
+                        os.unlink(fp)
+                        self._hash_memo.pop(fp, None)
+                    except Exception:
+                        pass
 
     def sync_once(self):
         with self._sync_lock:
@@ -963,36 +1140,58 @@ class AgentState(object):
                 self.cfg["server_url"],
                 urllib.parse.quote(str(self.cfg["screen_id"])),
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "ondeck-agent/" + AGENT_VERSION})
+            req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
             with urllib.request.urlopen(req, timeout=15) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
 
-            # Download & verify any missing assets before swapping local manifest
+            # Download & verify any missing assets; isolate per-asset failures
+            valid_rels = set()
             for asset in raw.get("assets") or []:
                 rel = asset.get("local_path")
                 if not rel:
                     continue
-                dest = self.asset_path(rel)
+                try:
+                    dest = self.asset_path(rel)
+                except ValueError as exc:
+                    log.warning("Skipping unsafe asset path %r: %s", rel, exc)
+                    continue
+                valid_rels.add(rel)
                 expected_sha = asset.get("sha256")
                 if os.path.exists(dest):
-                    if not expected_sha or sha256_file(dest) == expected_sha:
-                        continue
+                    try:
+                        if not expected_sha or self._sha256_cached(dest) == expected_sha:
+                            continue
+                    except Exception:
+                        pass
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 dl_url = self.cfg["server_url"] + asset["url"]
                 tmp = dest + ".tmp"
                 log.info("Downloading asset %s -> %s", dl_url, dest)
                 h = hashlib.sha256()
-                with urllib.request.urlopen(dl_url, timeout=120) as dr, open(tmp, "wb") as out:
-                    while True:
-                        chunk = dr.read(256 * 1024)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        h.update(chunk)
-                if expected_sha and h.hexdigest() != expected_sha:
-                    os.unlink(tmp)
-                    raise ValueError("SHA-256 mismatch for %s" % rel)
-                os.replace(tmp, dest)
+                try:
+                    dl_req = urllib.request.Request(dl_url, headers=_auth_headers(self.cfg))
+                    with urllib.request.urlopen(dl_req, timeout=120) as dr, open(tmp, "wb") as out:
+                        while True:
+                            chunk = dr.read(256 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            h.update(chunk)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    actual = h.hexdigest()
+                    if expected_sha and actual != expected_sha:
+                        raise ValueError("SHA-256 mismatch for %s" % rel)
+                    os.replace(tmp, dest)
+                    st = os.stat(dest)
+                    self._hash_memo[dest] = ((st.st_size, st.st_mtime_ns), actual)
+                except Exception as exc:
+                    log.warning("Asset sync failed for %s: %s", rel, exc)
+                    try:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                    except Exception:
+                        pass
 
             # Rewrite asset URLs to local cache proxy so playback works seamlessly offline
             local_manifest = json.loads(json.dumps(raw))
@@ -1018,13 +1217,14 @@ class AgentState(object):
                 playing = "idle"
 
             with self.lock:
+                self._manifest_gen += 1
+                my_gen = self._manifest_gen
                 self.manifest = local_manifest
                 self.current_playing = playing
 
-            tmp_m = self.manifest_file + ".tmp"
-            with open(tmp_m, "w") as f:
-                json.dump(local_manifest, f)
-            os.replace(tmp_m, self.manifest_file)
+            _atomic_write_bytes(self.manifest_file, json.dumps(local_manifest).encode("utf-8"))
+            if valid_rels or (raw.get("mode") == "idle"):
+                self._prune_orphaned_cache(valid_rels)
             log.info(
                 "Synced manifest: mode=%s playing=%s assets=%d external_url=%s",
                 mode, playing, len(raw.get("assets") or []), standalone_url or "-",
@@ -1032,7 +1232,7 @@ class AgentState(object):
 
         if self.kiosk is not None:
             try:
-                self.kiosk.reconcile(local_manifest)
+                self.kiosk.reconcile(local_manifest, manifest_gen=my_gen)
             except Exception as exc:
                 log.warning("Kiosk reconcile error: %s", exc)
 
@@ -1040,7 +1240,7 @@ class AgentState(object):
         with self.lock:
             playing = self.current_playing
         payload = json.dumps({
-            "ip": get_local_ip(),
+            "ip": get_local_ip(self.cfg.get("server_url")),
             "uptime": get_uptime_sec(),
             "current_playing": playing,
             "player_mode": "ondeck",
@@ -1053,7 +1253,7 @@ class AgentState(object):
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "ondeck-agent/" + AGENT_VERSION},
+            headers=_auth_headers(self.cfg, {"Content-Type": "application/json"}),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -1064,10 +1264,56 @@ class AgentState(object):
             return {}
 
 
+_MAX_LOCAL_POST_BYTES = 64 * 1024
+
+
 def make_handler(state, hw):
     class LocalPlayerHandler(http.server.BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, fmt, *args):
             pass
+
+        def _is_loopback_host(self):
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return False
+            if host.startswith("["):
+                addr = host.split("]", 1)[0] + "]"
+            else:
+                addr = host.split(":", 1)[0]
+            return addr in ("127.0.0.1", "localhost", "[::1]")
+
+        def _check_local_post_auth(self):
+            if not self._is_loopback_host():
+                self.send_error(403, "Forbidden host")
+                return False
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self.send_error(415, "Content-Type must be application/json")
+                return False
+            tok = (self.headers.get("X-OnDeck-Local-Token") or "").strip()
+            if not tok or not hmac.compare_digest(tok, state.local_token):
+                self.send_error(403, "Invalid local token")
+                return False
+            return True
+
+        def _read_json_body(self):
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.send_error(400, "Invalid Content-Length")
+                return None
+            if length < 0 or length > _MAX_LOCAL_POST_BYTES:
+                self.send_error(413, "Request body too large")
+                return None
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception:
+                self.send_error(400, "Invalid JSON")
+                return None
 
         def do_HEAD(self):
             parsed = urllib.parse.urlparse(self.path)
@@ -1092,6 +1338,8 @@ def make_handler(state, hw):
             self.send_error(404)
 
         def do_POST(self):
+            if not self._check_local_post_auth():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path == "/local/hwstop":
@@ -1116,12 +1364,8 @@ def make_handler(state, hw):
                         pass
                 return
             if path == "/local/play-url":
-                length = int(self.headers.get("Content-Length") or "0")
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    body = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    self.send_error(400)
+                body = self._read_json_body()
+                if body is None:
                     return
                 target_url = body.get("url") or ""
                 if not _is_http_url(target_url):
@@ -1140,12 +1384,8 @@ def make_handler(state, hw):
                 self._send_json({"status": "ok" if ok else "rejected", "detail": detail})
                 return
             if path == "/local/hwplay":
-                length = int(self.headers.get("Content-Length") or "0")
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    body = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    self.send_error(400)
+                body = self._read_json_body()
+                if body is None:
                     return
                 res = hw.play(
                     body.get("local_path") or "",
@@ -1200,44 +1440,80 @@ def make_handler(state, hw):
                 return
 
             if path in ("/", "/player"):
-                # Proxy player HTML from server (or minimal fallback)
+                cached_html = os.path.join(state.ui_cache_dir, "player.html")
+                body = None
                 try:
                     url = "%s/player/%s" % (state.cfg["server_url"], urllib.parse.quote(str(state.cfg["screen_id"])))
                     with urllib.request.urlopen(url, timeout=10) as resp:
                         body = resp.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
+                    try:
+                        _atomic_write_bytes(cached_html, body)
+                    except Exception:
+                        pass
                 except Exception:
-                    fallback = b"<html><body style='background:#000;color:#fff;font-family:sans-serif;text-align:center;padding-top:40vh'><h1>Signage Server Offline</h1></body></html>"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(fallback)))
-                    self.end_headers()
-                    self.wfile.write(fallback)
-                    return
+                    if os.path.isfile(cached_html):
+                        try:
+                            with open(cached_html, "rb") as f:
+                                body = f.read()
+                        except Exception:
+                            body = None
+                if body is None:
+                    body = b"<html><head><meta http-equiv='refresh' content='15'></head><body style='background:#000;color:#fff;font-family:sans-serif;text-align:center;padding-top:40vh'><h1>Signage Server Offline</h1></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
 
             if path.startswith("/static/"):
+                rel = urllib.parse.unquote(path[len("/static/"):])
+                if "\x00" in rel or rel.startswith("/") or rel.startswith("\\"):
+                    self.send_error(403)
+                    return
+                norm_rel = os.path.normpath(rel.replace("\\", "/"))
+                if norm_rel.startswith("..") or "/../" in ("/" + norm_rel):
+                    self.send_error(403)
+                    return
+                ui_root = os.path.realpath(state.ui_cache_dir)
+                cached_fp = os.path.realpath(os.path.join(ui_root, "static", norm_rel))
+                if not cached_fp.startswith(ui_root + os.sep):
+                    self.send_error(403)
+                    return
+                meta_fp = cached_fp + ".ct"
+                body = None
+                ct = "application/octet-stream"
                 try:
-                    url = state.cfg["server_url"] + path
+                    url = state.cfg["server_url"] + "/static/" + urllib.parse.quote(norm_rel)
                     with urllib.request.urlopen(url, timeout=10) as resp:
                         body = resp.read()
                         ct = resp.headers.get("Content-Type", "application/octet-stream")
-                    self.send_response(200)
-                    self.send_header("Content-Type", ct)
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
+                    try:
+                        _atomic_write_bytes(cached_fp, body)
+                        _atomic_write_bytes(meta_fp, ct.encode("utf-8"))
+                    except Exception:
+                        pass
                 except Exception:
+                    if os.path.isfile(cached_fp):
+                        try:
+                            with open(cached_fp, "rb") as f:
+                                body = f.read()
+                            if os.path.isfile(meta_fp):
+                                with open(meta_fp, "r") as f:
+                                    ct = f.read().strip() or ct
+                        except Exception:
+                            body = None
+                if body is None:
                     self.send_error(502)
                     return
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
 
             self.send_error(404)
 
@@ -1270,8 +1546,23 @@ def make_handler(state, hw):
                 if rng and rng.startswith("bytes="):
                     spec = rng[6:].split(",")[0].strip()
                     parts = spec.split("-", 1)
-                    start = int(parts[0]) if parts[0] else 0
-                    end = int(parts[1]) if len(parts) > 1 and parts[1] else size - 1
+                    try:
+                        if len(parts) != 2 or (not parts[0] and not parts[1]):
+                            raise ValueError("bad range")
+                        if not parts[0]:
+                            suffix = int(parts[1])
+                            if suffix <= 0 or size == 0:
+                                raise ValueError("bad suffix")
+                            start = max(0, size - suffix)
+                            end = size - 1
+                        else:
+                            start = int(parts[0])
+                            end = int(parts[1]) if parts[1] else size - 1
+                    except ValueError:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % size)
+                        self.end_headers()
+                        return
                     end = min(end, size - 1)
                     if start >= size or start > end:
                         self.send_response(416)
@@ -1348,7 +1639,17 @@ def _clear_saved_window_placement(profile_dir):
         pass
 
 
-def _write_kiosk_xinit_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222):
+def _clear_chromium_singletons(profile_dir):
+    for fn in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = os.path.join(profile_dir, fn)
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except Exception:
+            pass
+
+
+def _write_kiosk_xinit_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222, script_path=None):
     os.makedirs(profile_dir, exist_ok=True)
     xdg_cache = os.path.join(profile_dir, "xdg-cache")
     xdg_config = os.path.join(profile_dir, "xdg-config")
@@ -1376,7 +1677,8 @@ if [[ -n "$OUT" ]]; then
   fi
 fi"""
 
-    script_path = "/opt/ondeck-agent/kiosk-xinit.sh"
+    if not script_path:
+        script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kiosk-xinit.sh")
     os.makedirs(os.path.dirname(script_path), exist_ok=True)
     content = """#!/usr/bin/env bash
 export XDG_CACHE_HOME=%s
@@ -1427,7 +1729,6 @@ exec %s \\
   --disable-dev-shm-usage \\
   --autoplay-policy=no-user-gesture-required \\
   --remote-debugging-port=%d \\
-  --remote-allow-origins=* \\
   --check-for-update-interval=31536000 \\
   --user-data-dir=%s \\
   %s
@@ -1441,9 +1742,7 @@ exec %s \\
         shlex.quote(profile_dir),
         shlex.quote(player_url),
     )
-    with open(script_path, "w") as f:
-        f.write(content)
-    os.chmod(script_path, 0o755)
+    _atomic_write_bytes(script_path, content.encode("utf-8"), mode=0o755)
     return script_path
 
 
@@ -1467,7 +1766,7 @@ def _resolve_cage_bin():
     return None
 
 
-def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222, cage_bin="/usr/bin/cage", script_path="/opt/ondeck-agent/kiosk-wayland.sh"):
+def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222, cage_bin="/usr/bin/cage", script_path=None):
     os.makedirs(profile_dir, exist_ok=True)
     xdg_cache = os.path.join(profile_dir, "xdg-cache")
     xdg_config = os.path.join(profile_dir, "xdg-config")
@@ -1489,11 +1788,13 @@ def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotat
 if command -v wlr-randr >/dev/null 2>&1; then
   (
     for _ in $(seq 1 30); do
-      if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
-        OUTS="$(WAYLAND_DISPLAY=wayland-0 wlr-randr 2>/dev/null | awk '/^[^[:space:]]/{print $1}')"
+      SOCK="$(ls -1 "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\\.lock$' | head -n1 || true)"
+      if [ -n "$SOCK" ] && [ -S "$SOCK" ]; then
+        WLD="$(basename "$SOCK")"
+        OUTS="$(WAYLAND_DISPLAY="$WLD" wlr-randr 2>/dev/null | awk '/^[^[:space:]]/{print $1}')"
         if [ -n "$OUTS" ]; then
           for OUT in $OUTS; do
-            WAYLAND_DISPLAY=wayland-0 wlr-randr --output "$OUT" --transform %s 2>/dev/null || true
+            WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT" --transform %s 2>/dev/null || true
           done
           break
         fi
@@ -1507,11 +1808,14 @@ fi""" % shlex.quote(wl_transform)
     if os.path.exists("/run/seatd.sock"):
         seatd_line = "export LIBSEAT_BACKEND=seatd"
 
+    if not script_path:
+        script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kiosk-wayland.sh")
     os.makedirs(os.path.dirname(script_path), exist_ok=True)
     content = """#!/usr/bin/env bash
 export XDG_RUNTIME_DIR=/run/ondeck-wayland
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
+rm -f "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true
 export XDG_CACHE_HOME=%s
 export XDG_CONFIG_HOME=%s
 export WLR_LIBINPUT_NO_DEVICES=1
@@ -1541,7 +1845,6 @@ exec %s -s -- %s \\
   --disable-dev-shm-usage \\
   --autoplay-policy=no-user-gesture-required \\
   --remote-debugging-port=%d \\
-  --remote-allow-origins=* \\
   --check-for-update-interval=31536000 \\
   --user-data-dir=%s \\
   %s
@@ -1557,9 +1860,7 @@ exec %s -s -- %s \\
         shlex.quote(profile_dir),
         shlex.quote(player_url),
     )
-    with open(script_path, "w") as f:
-        f.write(content)
-    os.chmod(script_path, 0o755)
+    _atomic_write_bytes(script_path, content.encode("utf-8"), mode=0o755)
     return script_path
 
 
@@ -1574,12 +1875,17 @@ class KioskController(object):
         port = int(cfg.get("local_port", 8787))
         ws_base = cfg["server_url"].replace("https://", "wss://").replace("http://", "ws://")
         ws_url = "%s/ws/player/%s" % (ws_base, urllib.parse.quote(str(cfg["screen_id"])))
-        self.player_url = "http://127.0.0.1:%d/player?screen_id=%s&manifest_url=/local/manifest&ws_url=%s" % (
+        local_tok = getattr(state, "local_token", "") if state is not None else ""
+        self.player_url = "http://127.0.0.1:%d/player?screen_id=%s&manifest_url=/local/manifest&ws_url=%s&local_token=%s" % (
             port,
             urllib.parse.quote(str(cfg["screen_id"])),
             urllib.parse.quote(ws_url, safe=""),
+            urllib.parse.quote(local_tok, safe=""),
         )
         self._lock = threading.Lock()
+        self._nav_lock = threading.Lock()
+        self._nav_gen = 0
+        self._last_reconcile_gen = 0
         self.desired_external_url = None
         self.active_url = None
         self.active_exit_transition = None
@@ -1591,6 +1897,13 @@ class KioskController(object):
         self._proc = None
         self._restart_requested = threading.Event()
 
+    def _script_dir(self):
+        ag = self.cfg.get("agent_path") or os.path.realpath(__file__)
+        cand = os.path.dirname(os.path.realpath(ag))
+        if cand and os.access(cand, os.W_OK):
+            return cand
+        return self.cfg.get("cache_dir") or cand
+
     def desired_url(self):
         with self._lock:
             return self.desired_external_url or self.temp_url or self.player_url
@@ -1600,31 +1913,43 @@ class KioskController(object):
             return bool(self.desired_external_url or self.temp_url)
 
     def _navigate_to(self, nav_url, logical_url, exit_transition=None, enter_transition=None, run_exit=False):
-        if run_exit and exit_transition:
-            cdp_run_exit_transition(self.cdp_port, exit_transition, timeout=3.0)
         with self._lock:
-            prev_sid = self.last_enter_script_id
-        last_err = ""
-        for attempt in range(3):
-            ok, detail, new_sid = cdp_navigate_with_transition(
-                self.cdp_port,
-                nav_url,
-                timeout=4.0,
-                enter_transition=enter_transition,
-                prev_script_id=prev_sid if attempt == 0 else None,
-            )
-            if ok:
+            self._nav_gen += 1
+            my_nav = self._nav_gen
+        with self._nav_lock:
+            with self._lock:
+                if my_nav != self._nav_gen:
+                    return False, "superseded"
+            if run_exit and exit_transition:
+                cdp_run_exit_transition(self.cdp_port, exit_transition, timeout=3.0)
+            with self._lock:
+                if my_nav != self._nav_gen:
+                    return False, "superseded"
+                prev_sid = self.last_enter_script_id
+            last_err = ""
+            for attempt in range(3):
                 with self._lock:
-                    self.active_url = logical_url
-                    self.last_enter_script_id = new_sid
-                log.info("Navigated Chromium top-level -> %s", logical_url)
-                return True, "ok"
-            last_err = detail
-            if attempt < 2:
-                time.sleep(0.5)
-        log.warning("CDP navigate to %s failed (%s); restarting kiosk directly at target URL.", logical_url, last_err)
-        self._restart_requested.set()
-        return False, last_err
+                    if my_nav != self._nav_gen:
+                        return False, "superseded"
+                ok, detail, new_sid = cdp_navigate_with_transition(
+                    self.cdp_port,
+                    nav_url,
+                    timeout=4.0,
+                    enter_transition=enter_transition,
+                    prev_script_id=prev_sid if attempt == 0 else None,
+                )
+                if ok:
+                    with self._lock:
+                        self.active_url = logical_url
+                        self.last_enter_script_id = new_sid
+                    log.info("Navigated Chromium top-level -> %s", logical_url)
+                    return True, "ok"
+                last_err = detail
+                if attempt < 2:
+                    time.sleep(0.5)
+            log.warning("CDP navigate to %s failed (%s); restarting kiosk directly at target URL.", logical_url, last_err)
+            self._restart_requested.set()
+            return False, last_err
 
     def play_temporary_url(self, url, duration_sec, transition=None):
         if not _is_http_url(url):
@@ -1674,7 +1999,7 @@ class KioskController(object):
         nav_url = _append_enter_transition(self.player_url, trans)
         self._navigate_to(nav_url, self.player_url, exit_transition=trans, run_exit=True)
 
-    def reconcile(self, manifest):
+    def reconcile(self, manifest, manifest_gen=None):
         ext = extract_standalone_url(manifest)
         mkey = _manifest_key(manifest)
         alert = (manifest.get("alert") or {}) if isinstance(manifest, dict) else {}
@@ -1682,6 +2007,10 @@ class KioskController(object):
         alert_exit = _norm_transition(alert.get("exit_transition")) if manifest.get("mode") == "alert" else None
 
         with self._lock:
+            if manifest_gen is not None:
+                if manifest_gen < self._last_reconcile_gen:
+                    return
+                self._last_reconcile_gen = manifest_gen
             prev_mkey = self._last_manifest_key
             self._last_manifest_key = mkey
             prev_ext = self.desired_external_url
@@ -1758,15 +2087,19 @@ class KioskController(object):
             )
 
             _clear_saved_window_placement(profile_dir)
+            _clear_chromium_singletons(profile_dir)
+            sdir = self._script_dir()
             if use_wayland:
                 wl_script = _write_kiosk_wayland_script(
-                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port, cage_bin=cage_bin
+                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port,
+                    cage_bin=cage_bin, script_path=os.path.join(sdir, "kiosk-wayland.sh"),
                 )
                 launch_cmd = ["/bin/bash", wl_script]
                 log.info("Starting kiosk (Wayland/cage): %s", launch_url)
             else:
                 xinit_script = _write_kiosk_xinit_script(
-                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port
+                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port,
+                    script_path=os.path.join(sdir, "kiosk-xinit.sh"),
                 )
                 launch_cmd = [
                     "xinit",
@@ -1783,7 +2116,7 @@ class KioskController(object):
 
             started_at = time.monotonic()
             try:
-                proc = subprocess.Popen(launch_cmd, preexec_fn=os.setsid)
+                proc = subprocess.Popen(launch_cmd, start_new_session=True)
                 with self._lock:
                     self._proc = proc
                     self.active_url = launch_url
@@ -1838,17 +2171,14 @@ def main():
         _mute_alsa_audio()
     state = AgentState(cfg)
     updater = SelfUpdater(cfg)
+    if cfg.get("auto_update", True) and updater.record_boot_and_check_rollback():
+        sys.exit(1)
     hw = HardwareVideoPlayer(state)
     state.hw = hw
     stop_event = threading.Event()
 
     def handle_sig(signum, frame):
-        log.info("Signal %s received, shutting down...", signum)
         stop_event.set()
-        try:
-            hw.stop()
-        except Exception:
-            pass
 
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
@@ -1879,12 +2209,17 @@ def main():
     sync_int = max(5, int(cfg.get("sync_interval_sec", 30)))
     hb_int = max(10, int(cfg.get("heartbeat_interval_sec", 30)))
     upd_int = max(60, int(cfg.get("update_check_interval_sec", 300)))
-    next_sync = time.time() + (3 if kiosk.is_external_active() else sync_int)
-    next_hb = time.time() + hb_int
-    next_upd = time.time() + upd_int
+    boot_at = time.monotonic()
+    boot_reset_done = False
+    next_sync = boot_at + (3 if kiosk.is_external_active() else sync_int)
+    next_hb = boot_at + hb_int
+    next_upd = boot_at + upd_int
 
     while not stop_event.is_set():
-        now = time.time()
+        now = time.monotonic()
+        if not boot_reset_done and (now - boot_at) >= 60.0:
+            updater.reset_boot_counter()
+            boot_reset_done = True
         eff_sync_int = 3 if kiosk.is_external_active() else sync_int
         if next_sync > now + eff_sync_int:
             next_sync = now + eff_sync_int
@@ -1917,8 +2252,9 @@ def main():
 
     hw.stop()
     server.shutdown()
+    server.server_close()
     if kiosk_thread:
-        kiosk_thread.join(timeout=10)
+        kiosk_thread.join(timeout=12)
 
 
 if __name__ == "__main__":

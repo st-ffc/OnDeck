@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -116,6 +117,11 @@ CREATE TABLE IF NOT EXISTS activity_log (
     details TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS revoked_sessions (
+    jti TEXT PRIMARY KEY,
+    exp INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_schedule_rules_screen ON schedule_rules(screen_id);
 CREATE INDEX IF NOT EXISTS idx_screens_yodeck_id ON screens(yodeck_screen_id);
 CREATE INDEX IF NOT EXISTS idx_screens_ip ON screens(ip);
@@ -128,14 +134,39 @@ def get_conn(db_path: Optional[Path] = None) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=OFF")
     return conn
+
+
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """Upgrade transaction cleanly to a write lock before reading under WAL."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def is_recently_seen(last_seen_iso: Optional[str], timeout_sec: Optional[int] = None) -> bool:
+    """Return True if last_seen_iso is within timeout_sec of now."""
+    if not last_seen_iso:
+        return False
+    limit = int(timeout_sec if timeout_sec is not None else config.ONLINE_TIMEOUT_SEC)
+    try:
+        txt = str(last_seen_iso).strip()
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        dt = datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+        return age <= limit
+    except Exception:
+        return False
 
 
 def init_db(db_path: Optional[Path] = None) -> None:
     conn = get_conn(db_path)
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA_SQL)
         # Safe idempotent additive column migrations for existing deployments
         existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(screens)").fetchall()}
@@ -147,6 +178,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
             ("muted", "INTEGER DEFAULT 1"),
             ("overscan_json", "TEXT DEFAULT '{}'"),
             ("network_config_json", "TEXT DEFAULT '{}'"),
+            ("reported_ip", "TEXT"),
+            ("device_token_hash", "TEXT"),
         ]
         for col, col_def in add_cols:
             if col not in existing_cols:
@@ -194,6 +227,7 @@ def row_to_screen(row: sqlite3.Row) -> Dict[str, Any]:
         "yodeck_screen_id": row["yodeck_screen_id"],
         "name": row["name"],
         "ip": row["ip"],
+        "reported_ip": row["reported_ip"] if "reported_ip" in keys else None,
         "description": (row["description"] or "") if "description" in keys else "",
         "tags": _loads(row["tags_json"], []),
         "groups": _loads(row["groups_json"], []),
@@ -344,12 +378,12 @@ def get_pending_changes(conn: sqlite3.Connection) -> int:
 
 
 def bump_pending_changes(conn: sqlite3.Connection, delta: int = 1) -> int:
-    cur = get_pending_changes(conn) + delta
     conn.execute(
-        "INSERT OR REPLACE INTO kv_state (key, value) VALUES ('pending_changes', ?)",
-        (str(cur),),
+        """INSERT INTO kv_state (key, value) VALUES ('pending_changes', ?)
+           ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)""",
+        (str(int(delta)), int(delta)),
     )
-    return cur
+    return get_pending_changes(conn)
 
 
 def reset_pending_changes(conn: sqlite3.Connection) -> None:

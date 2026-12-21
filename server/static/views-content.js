@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   const O = window.OnDeck;
-  const { state, esc, fmtBytes, fmtDur, fmtHMS, shortDate, isMediaExpired, navigate, toast, api, openModal, closeModal, confirmModal, closeAllActionMenus, loadAll } = O;
+  const { state, esc, safeHttpUrl, fmtBytes, fmtDur, fmtHMS, shortDate, isMediaExpired, navigate, toast, api, openModal, closeModal, confirmModal, closeAllActionMenus, loadAll } = O;
 
   const DAY_LETTERS = O.DAY_LETTERS || ["M", "T", "W", "T", "F", "S", "S"];
 
@@ -71,16 +71,28 @@
   }
   function localInputToIso(val) {
     if (!val) return null;
-    return `${val}:00-08:00`;
+    return `${val}:00`;
   }
 
   function openMediaLightbox(m) {
+    const su = m.type === "url" ? safeHttpUrl(m.url) : "";
     const inner = m.type === "video"
       ? `<video controls autoplay src="/media/${encodeURIComponent(m.id)}" style="width:100%;max-height:66vh;background:#000;border-radius:6px;"></video>`
       : m.type === "image"
       ? `<img src="/media/${encodeURIComponent(m.id)}" style="width:100%;max-height:66vh;object-fit:contain;background:#0f172a;border-radius:6px;" />`
-      : `<div style="width:100%;height:62vh;"><iframe src="${esc(m.url)}" style="width:100%;height:100%;border:0;border-radius:6px;background:#fff;"></iframe></div>`;
-    openModal({ title: `Preview — ${m.name}`, size: "wide", bodyHtml: inner, footerHtml: `<button class="btn btn-gray" id="lb-close">Close</button>`, onMount: (_b, ft) => ft.querySelector("#lb-close").addEventListener("click", closeModal) });
+      : su
+      ? `<div style="width:100%;height:62vh;"><iframe src="${esc(su)}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;border-radius:6px;background:#fff;"></iframe></div>`
+      : `<div class="muted" style="padding:24px;text-align:center;">Invalid URL</div>`;
+    openModal({
+      title: `Preview — ${m.name}`,
+      size: "wide",
+      bodyHtml: inner,
+      footerHtml: `<button class="btn btn-gray" id="lb-close">Close</button>`,
+      onMount: (_b, ft) => ft.querySelector("#lb-close").addEventListener("click", closeModal),
+      onClose: () => {
+        document.querySelectorAll("#modal-body video").forEach(v => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
+      },
+    });
   }
 
   function openAddToPlaylistModal(mediaIds) {
@@ -270,8 +282,10 @@
 
     O.wireMenuToggles && O.wireMenuToggles(el);
     el.querySelector("#med-search").addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
       state.mediaSearch = e.target.value; renderMedia();
-      const inp = el.querySelector("#med-search"); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+      const inp = el.querySelector("#med-search"); inp.focus();
+      if (pos !== null) inp.setSelectionRange(pos, pos);
     });
     el.querySelector("#med-exp-toggle").addEventListener("click", () => { state.mediaExpiredOnly = !state.mediaExpiredOnly; renderMedia(); });
     el.querySelector("#med-sort").addEventListener("change", (e) => { state.mediaSort = e.target.value; renderMedia(); });
@@ -297,8 +311,10 @@
       if (item.dataset.mbulk === "addpl") return openAddToPlaylistModal(ids);
       const ok = await confirmModal({ title: `Delete ${ids.length} media item(s)?`, message: "Items used in playlists will be removed from those playlists as well.", confirmLabel: `Delete ${ids.length}`, danger: true });
       if (!ok) return;
-      for (const id of ids) { await api(`/api/media/${encodeURIComponent(id)}?force=true`, { method: "DELETE" }); state.mediaSelected.delete(id); }
-      toast(`Deleted ${ids.length} media item(s)`, "ok"); await loadAll();
+      try {
+        for (const id of ids) { await api(`/api/media/${encodeURIComponent(id)}?force=true`, { method: "DELETE" }); state.mediaSelected.delete(id); }
+        toast(`Deleted ${ids.length} media item(s)`, "ok"); await loadAll();
+      } catch (err) { toast(`Delete failed: ${err.message}`, "err"); }
     }));
   }
 
@@ -336,11 +352,14 @@
     }
     const d = state.mediaDraft;
     const refs = state.playlists.filter(p => (p.items || []).some(it => it.media_id === m.id));
+    const safeUrl = m.type === "url" ? safeHttpUrl(m.url) : "";
     const previewHtml = m.type === "video"
       ? `<video controls src="/media/${encodeURIComponent(m.id)}" style="width:100%;height:100%;object-fit:contain;"></video>`
       : m.type === "image"
       ? `<img src="/media/${encodeURIComponent(m.id)}" alt="${esc(m.name)}" />`
-      : `<iframe src="${esc(m.url)}" style="background:#fff;"></iframe>`;
+      : safeUrl
+      ? `<iframe src="${esc(safeUrl)}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" style="background:#fff;"></iframe>`
+      : `<div class="muted" style="padding:18px;text-align:center;">Invalid URL</div>`;
 
     let tabHtml = "";
     if (state.mediaTab === "basic") {
@@ -502,9 +521,9 @@
             const dz = body.querySelector("#am-dropzone"), inp = body.querySelector("#am-file-input");
             dz.addEventListener("click", () => inp.click());
             inp.addEventListener("change", (e) => { files = files.concat(Array.from(e.target.files)); drawQueue(); });
-            dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
-            dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
-            dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("drag-over"); files = files.concat(Array.from(e.dataTransfer.files)); drawQueue(); });
+            dz.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add("drag-over"); });
+            dz.addEventListener("dragleave", (e) => { e.stopPropagation(); dz.classList.remove("drag-over"); });
+            dz.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("drag-over"); files = files.concat(Array.from(e.dataTransfer.files)); drawQueue(); });
             drawQueue();
           }
           ft.querySelector("#am-submit").addEventListener("click", async () => {
@@ -546,11 +565,18 @@
     const tType = (draft.transition_type || "fade").toLowerCase();
     const tMs = tType === "none" ? 0 : Math.max(120, Number(draft.transition_duration_ms || 500));
     const tLabel = (TRANSITION_OPTIONS.find(([v]) => v === tType) || ["", tType])[1];
-    let idx = 0, timer = null, activeLayer = null;
+    let idx = 0, timer = null, transTimer = null, closed = false, activeLayer = null;
+    const stopAll = () => {
+      closed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (transTimer) { clearTimeout(transTimer); transTimer = null; }
+      document.querySelectorAll("#plp-stage video").forEach(v => { try { v.pause(); v.removeAttribute("src"); v.load(); v.remove(); } catch {} });
+    };
     openModal({
       title: `Preview Playlist — ${draft.name} (${tLabel}${tMs ? ` · ${(tMs / 1000).toFixed(1)}s` : ""})`,
       size: "wide",
       bodyHtml: `<div style="position:relative;background:#000;border-radius:6px;height:56vh;display:flex;align-items:center;justify-content:center;overflow:hidden;" id="plp-stage"></div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;"><span class="muted" id="plp-meta"></span><div style="display:flex;gap:6px;"><button class="btn btn-sm" id="plp-prev">&larr; Prev</button><button class="btn btn-sm btn-primary" id="plp-next">Next &rarr;</button></div></div>`,
+      onClose: stopAll,
       onMount: (body) => {
         const stage = body.querySelector("#plp-stage"), meta = body.querySelector("#plp-meta");
         const makeContent = (it) => {
@@ -558,26 +584,37 @@
           d.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#000;overflow:hidden;";
           if (it.m.type === "video") d.innerHTML = `<video src="/media/${encodeURIComponent(it.m.id)}" autoplay muted controls style="max-width:100%;max-height:100%;"></video>`;
           else if (it.m.type === "image") d.innerHTML = `<img src="/media/${encodeURIComponent(it.m.id)}" style="max-width:100%;max-height:100%;object-fit:contain;" />`;
-          else d.innerHTML = `<iframe src="${esc(it.m.url)}" style="width:100%;height:100%;border:0;background:#fff;"></iframe>`;
+          else {
+            const su = safeHttpUrl(it.m.url);
+            d.innerHTML = su ? `<iframe src="${esc(su)}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;background:#fff;"></iframe>` : `<div class="muted">Invalid URL</div>`;
+          }
           return d;
         };
         const show = () => {
-          if (timer) clearTimeout(timer);
+          if (closed) return;
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (transTimer) { clearTimeout(transTimer); transTimer = null; }
           const it = items[idx % items.length];
           const durSec = it.duration > 0 ? it.duration : (it.m.type === "url" ? 15 : (it.m.type === "image" ? 10 : 10));
           meta.textContent = `Item ${(idx % items.length) + 1} / ${items.length}: ${it.m.name} (${it.duration > 0 ? it.duration + "s" : (it.m.type === "video" ? "full" : durSec + "s")})`;
           const prev = activeLayer;
           const nextEl = makeContent(it);
+          const destroyEl = (node) => {
+            if (!node) return;
+            node.querySelectorAll("video").forEach(v => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
+            node.remove();
+          };
           if (!prev || tType === "none" || tMs <= 0) {
-            if (prev) prev.remove();
+            destroyEl(prev);
             stage.appendChild(nextEl);
             activeLayer = nextEl;
           } else if (tType === "dip_to_black") {
             const half = Math.max(120, Math.round(tMs / 2));
             prev.style.transition = `opacity ${half}ms ease`;
             prev.style.opacity = "0";
-            setTimeout(() => {
-              prev.remove();
+            transTimer = setTimeout(() => {
+              if (closed) return;
+              destroyEl(prev);
               nextEl.style.opacity = "0";
               stage.appendChild(nextEl);
               activeLayer = nextEl;
@@ -606,10 +643,10 @@
                 prev.style.transition = `transform ${tMs}ms ease`;
                 prev.style.transform = tType === "slide_left" ? "translateX(-100%)" : (tType === "slide_right" ? "translateX(100%)" : "translateY(-100%)");
               }
-              setTimeout(() => prev.remove(), tMs + 40);
+              transTimer = setTimeout(() => destroyEl(prev), tMs + 40);
             });
           }
-          timer = setTimeout(() => { idx++; show(); }, Math.max(3, durSec) * 1000);
+          timer = setTimeout(() => { if (!closed) { idx++; show(); } }, Math.max(3, durSec) * 1000);
         };
         body.querySelector("#plp-prev").addEventListener("click", () => { idx = (idx - 1 + items.length) % items.length; show(); });
         body.querySelector("#plp-next").addEventListener("click", () => { idx = (idx + 1) % items.length; show(); });
@@ -633,7 +670,7 @@
           <table class="yd-table">
             <thead><tr><th style="width:36px;"><input type="checkbox" class="yd-check" id="pl-all" ${allChecked ? "checked" : ""} /></th><th>Name</th><th>Items</th><th>Duration</th><th>Options</th><th>Used In</th><th style="width:52px;text-align:right;">Actions</th></tr></thead>
             <tbody>
-              ${list.map(p => {
+              ${list.length ? list.map(p => {
                 const isSel = state.playlistSelected.has(p.id);
                 return `
                   <tr class="${isSel ? "row-selected" : ""}">
@@ -651,26 +688,39 @@
                       <button type="button" class="action-menu-item danger" data-pact="delete" data-pid="${esc(p.id)}">Delete</button>
                     </div></div></td>
                   </tr>`;
-              }).join("")}
+              }).join("") : `<tr><td colspan="7" class="muted" style="text-align:center;padding:28px;">No playlists yet. Click <strong>Add Playlist</strong> to create one.</td></tr>`}
             </tbody>
           </table>
         </div>`;
     } else {
-      bodyHtml = `<div class="playlist-grid">` + list.map(p => {
+      bodyHtml = list.length ? `<div class="playlist-grid">` + list.map(p => {
+        const isSel = state.playlistSelected.has(p.id);
         const cells = [0, 1, 2, 3].map(i => {
           const it = (p.items || [])[i];
           if (!it) return `<div class="pl-strip-empty"></div>`;
           return it.thumb_url ? `<img src="${esc(it.thumb_url)}" loading="lazy" alt="" />` : `<div class="pl-strip-empty">${esc((it.type || "url").toUpperCase())}</div>`;
         }).join("");
         return `
-          <div class="playlist-card" data-open-pl="${esc(p.id)}">
-            <div class="pl-strip">${cells}</div>
+          <div class="playlist-card ${isSel ? "row-selected" : ""}">
+            <div class="pl-strip" style="position:relative;cursor:pointer;" data-open-pl="${esc(p.id)}">
+              <label class="monitor-card-check" onclick="event.stopPropagation();"><input type="checkbox" class="yd-check pl-cb" data-pid="${esc(p.id)}" ${isSel ? "checked" : ""} /></label>
+              ${cells}
+            </div>
             <div class="pl-card-body">
-              <div style="font-weight:600;margin-bottom:5px;">${esc(p.name)}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:5px;">
+                <button type="button" class="name-link" style="font-weight:600;text-align:left;" data-open-pl="${esc(p.id)}">${esc(p.name)}</button>
+                <div class="action-menu-wrap"><button type="button" class="btn-icon-dots" data-menu-toggle>&#8942;</button><div class="action-menu-dropdown hidden">
+                  <button type="button" class="action-menu-item" data-pact="edit" data-pid="${esc(p.id)}">Edit</button>
+                  <button type="button" class="action-menu-item" data-pact="preview" data-pid="${esc(p.id)}">Preview</button>
+                  <button type="button" class="action-menu-item" data-pact="dup" data-pid="${esc(p.id)}">Duplicate</button>
+                  <div class="action-menu-divider"></div>
+                  <button type="button" class="action-menu-item danger" data-pact="delete" data-pid="${esc(p.id)}">Delete</button>
+                </div></div>
+              </div>
               <div style="display:flex;gap:6px;align-items:center;"><span class="pill pill-gray">${p.items.length} items</span><span class="muted">${fmtHMS(playlistTotalDuration(p))}</span>${p.shuffle ? `<span class="pill pill-orange">Shuffle</span>` : ""}</div>
             </div>
           </div>`;
-      }).join("") + `</div>`;
+      }).join("") + `</div>` : `<div class="card muted" style="text-align:center;padding:36px;">No playlists yet. Click <strong>Add Playlist</strong> to create one.</div>`;
     }
 
     el.innerHTML = `
@@ -692,7 +742,12 @@
     `;
 
     O.wireMenuToggles && O.wireMenuToggles(el);
-    el.querySelector("#pl-search").addEventListener("input", (e) => { state.playlistSearch = e.target.value; renderPlaylists(); const inp = el.querySelector("#pl-search"); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); });
+    el.querySelector("#pl-search").addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.playlistSearch = e.target.value; renderPlaylists();
+      const inp = el.querySelector("#pl-search"); inp.focus();
+      if (pos !== null) inp.setSelectionRange(pos, pos);
+    });
     el.querySelector("#pl-v-list").addEventListener("click", () => { state.playlistViewMode = "list"; renderPlaylists(); });
     el.querySelector("#pl-v-grid").addEventListener("click", () => { state.playlistViewMode = "grid"; renderPlaylists(); });
     el.querySelector("#pl-refresh").addEventListener("click", () => loadAll());
@@ -706,8 +761,10 @@
           ft.querySelector("#npl-cancel").addEventListener("click", closeModal);
           ft.querySelector("#npl-ok").addEventListener("click", async () => {
             const name = body.querySelector("#npl-name").value.trim(); if (!name) return toast("Name required.", "err");
-            const created = await api("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, shuffle: false, items: [] }) });
-            closeModal(); await loadAll(); navigate("playlists", { editingPlaylistId: created.id });
+            try {
+              const created = await api("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, shuffle: false, items: [] }) });
+              closeModal(); await loadAll(); navigate("playlists", { editingPlaylistId: created.id });
+            } catch (err) { toast(err.message, "err"); }
           });
         },
       });
@@ -717,22 +774,26 @@
     el.querySelector("#pl-bulk-del").addEventListener("click", async () => {
       const ids = Array.from(state.playlistSelected);
       if (!(await confirmModal({ title: `Delete ${ids.length} playlist(s)?`, message: "Removes selected playlists from layouts too.", confirmLabel: "Delete", danger: true }))) return;
-      for (const id of ids) { await api(`/api/playlists/${encodeURIComponent(id)}?force=true`, { method: "DELETE" }); state.playlistSelected.delete(id); }
-      toast(`Deleted ${ids.length} playlist(s)`, "ok"); await loadAll();
+      try {
+        for (const id of ids) { await api(`/api/playlists/${encodeURIComponent(id)}?force=true`, { method: "DELETE" }); state.playlistSelected.delete(id); }
+        toast(`Deleted ${ids.length} playlist(s)`, "ok"); await loadAll();
+      } catch (err) { toast(err.message, "err"); }
     });
     el.querySelectorAll("[data-open-pl]").forEach(c => c.addEventListener("click", () => navigate("playlists", { editingPlaylistId: c.dataset.openPl })));
     el.querySelectorAll("[data-pact]").forEach(item => item.addEventListener("click", async () => {
       const p = state.playlists.find(x => x.id === item.dataset.pid); closeAllActionMenus(); if (!p) return;
-      if (item.dataset.pact === "edit") navigate("playlists", { editingPlaylistId: p.id });
-      else if (item.dataset.pact === "preview") openPlaylistPreviewModal(p);
-      else if (item.dataset.pact === "dup") {
-        await api("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: `${p.name} (Copy)`, shuffle: p.shuffle, transition_type: p.transition_type || "fade", transition_duration_ms: p.transition_duration_ms ?? 500, items: p.items }) });
-        toast("Playlist duplicated", "ok"); await loadAll();
-      } else if (item.dataset.pact === "delete") {
-        if (!(await confirmModal({ title: `Delete "${p.name}"?`, message: `Used in ${layoutUsageCount(p.id)} layout(s).`, confirmLabel: "Delete", danger: true }))) return;
-        await api(`/api/playlists/${encodeURIComponent(p.id)}?force=true`, { method: "DELETE" });
-        toast(`Deleted "${p.name}"`, "ok"); await loadAll();
-      }
+      try {
+        if (item.dataset.pact === "edit") navigate("playlists", { editingPlaylistId: p.id });
+        else if (item.dataset.pact === "preview") openPlaylistPreviewModal(p);
+        else if (item.dataset.pact === "dup") {
+          await api("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: `${p.name} (Copy)`, shuffle: p.shuffle, transition_type: p.transition_type || "fade", transition_duration_ms: p.transition_duration_ms ?? 500, items: p.items }) });
+          toast("Playlist duplicated", "ok"); await loadAll();
+        } else if (item.dataset.pact === "delete") {
+          if (!(await confirmModal({ title: `Delete "${p.name}"?`, message: `Used in ${layoutUsageCount(p.id)} layout(s).`, confirmLabel: "Delete", danger: true }))) return;
+          await api(`/api/playlists/${encodeURIComponent(p.id)}?force=true`, { method: "DELETE" });
+          toast(`Deleted "${p.name}"`, "ok"); await loadAll();
+        }
+      } catch (err) { toast(err.message, "err"); }
     }));
   }
 
@@ -866,19 +927,21 @@
 
       <div class="accordion open">
         <div class="accordion-head" onclick="this.parentElement.classList.toggle('open')"><span>Playback Options</span><span>&#9662;</span></div>
-        <div class="accordion-body" style="display:flex;align-items:center;gap:22px;flex-wrap:wrap;">
-          <label class="toggle-switch"><input type="checkbox" id="ple-shuffle" ${draft.shuffle ? "checked" : ""} /><span class="toggle-track"></span><span>Random Playback (Shuffle)</span></label>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <label class="muted" for="ple-trans-type" style="font-weight:600;white-space:nowrap;">Item Transition</label>
-            <select class="select" id="ple-trans-type" style="width:170px;">
-              ${TRANSITION_OPTIONS.map(([v, l]) => `<option value="${v}" ${(draft.transition_type || "fade") === v ? "selected" : ""}>${l}</option>`).join("")}
-            </select>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <label class="muted" for="ple-trans-ms" style="font-weight:600;white-space:nowrap;">Duration</label>
-            <select class="select" id="ple-trans-ms" style="width:110px;" ${(draft.transition_type || "fade") === "none" ? "disabled" : ""}>
-              ${TRANSITION_DURATIONS.map(([v, l]) => `<option value="${v}" ${Number(draft.transition_duration_ms ?? 500) === v ? "selected" : ""}>${l}</option>`).join("")}
-            </select>
+        <div class="accordion-body">
+          <div style="display:flex;align-items:center;gap:22px;flex-wrap:wrap;">
+            <label class="toggle-switch"><input type="checkbox" id="ple-shuffle" ${draft.shuffle ? "checked" : ""} /><span class="toggle-track"></span><span>Random Playback (Shuffle)</span></label>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="muted" for="ple-trans-type" style="font-weight:600;white-space:nowrap;">Item Transition</label>
+              <select class="select" id="ple-trans-type" style="width:170px;">
+                ${TRANSITION_OPTIONS.map(([v, l]) => `<option value="${v}" ${(draft.transition_type || "fade") === v ? "selected" : ""}>${l}</option>`).join("")}
+              </select>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="muted" for="ple-trans-ms" style="font-weight:600;white-space:nowrap;">Duration</label>
+              <select class="select" id="ple-trans-ms" style="width:110px;" ${(draft.transition_type || "fade") === "none" ? "disabled" : ""}>
+                ${TRANSITION_DURATIONS.map(([v, l]) => `<option value="${v}" ${Number(draft.transition_duration_ms ?? 500) === v ? "selected" : ""}>${l}</option>`).join("")}
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -952,7 +1015,12 @@
     el.querySelector("#ple-trans-ms").addEventListener("change", (e) => { draft.transition_duration_ms = Number(e.target.value) || 500; });
     el.querySelector("#ple-folder-toggle").addEventListener("change", (e) => { state.playlistFolderView = e.target.checked; renderPlaylistEditor(el); });
     const ps = el.querySelector("#ple-pick-search");
-    if (ps) ps.addEventListener("input", (e) => { state.pickerSearch = e.target.value; renderPlaylistEditor(el); const n = el.querySelector("#ple-pick-search"); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } });
+    if (ps) ps.addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.pickerSearch = e.target.value; renderPlaylistEditor(el);
+      const n = el.querySelector("#ple-pick-search");
+      if (n) { n.focus(); if (pos !== null) n.setSelectionRange(pos, pos); }
+    });
     el.querySelectorAll("[data-ptype]").forEach(b => b.addEventListener("click", () => { state.pickerType = b.dataset.ptype; renderPlaylistEditor(el); }));
     el.querySelectorAll("[data-add-mid]").forEach(b => b.addEventListener("click", () => pushItem(b.dataset.addMid)));
     el.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => { draft.items.splice(Number(b.dataset.rm), 1); renderPlaylistEditor(el); }));
@@ -1102,7 +1170,9 @@
         <button type="button" class="action-menu-item danger" data-lact="delete" data-shid="${esc(sh.id)}">Delete</button>
       </div></div>`;
 
-    const bodyHtml = state.layoutViewMode === "grid"
+    const bodyHtml = !list.length
+      ? `<div class="card muted" style="text-align:center;padding:36px;">No layouts yet. Click <strong>Add Layout</strong> to create one.</div>`
+      : state.layoutViewMode === "grid"
       ? `<div class="playlist-grid">` + list.map(sh => `
           <div class="playlist-card">
             <div class="layout-mini-thumb" style="cursor:pointer;" data-open-show="${esc(sh.id)}">${renderMiniCanvas(sh)}</div>
@@ -1146,7 +1216,12 @@
     `;
 
     O.wireMenuToggles && O.wireMenuToggles(el);
-    el.querySelector("#lay-search").addEventListener("input", (e) => { state.layoutSearch = e.target.value; renderLayouts(); const inp = el.querySelector("#lay-search"); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); });
+    el.querySelector("#lay-search").addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.layoutSearch = e.target.value; renderLayouts();
+      const inp = el.querySelector("#lay-search"); inp.focus();
+      if (pos !== null) inp.setSelectionRange(pos, pos);
+    });
     el.querySelector("#lay-f-all").addEventListener("click", () => { state.layoutFilter = "all"; renderLayouts(); });
     el.querySelector("#lay-f-multi").addEventListener("click", () => { state.layoutFilter = "multi"; renderLayouts(); });
     el.querySelector("#lay-v-grid").addEventListener("click", () => { state.layoutViewMode = "grid"; renderLayouts(); });
@@ -1155,23 +1230,26 @@
     el.querySelectorAll("[data-open-show]").forEach(b => b.addEventListener("click", () => { state.selectedRegionIdx = 0; navigate("layouts", { editingShowId: b.dataset.openShow }); }));
     el.querySelectorAll("[data-lact]").forEach(item => item.addEventListener("click", async () => {
       const sh = state.shows.find(x => x.id === item.dataset.shid); closeAllActionMenus(); if (!sh) return;
-      if (item.dataset.lact === "edit") { state.selectedRegionIdx = 0; navigate("layouts", { editingShowId: sh.id }); }
-      else if (item.dataset.lact === "dup") {
-        await api("/api/shows", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: `${sh.name} (Copy)`, canvas_width: sh.canvas_width, canvas_height: sh.canvas_height, background_color: sh.background_color || "#000000", regions: sh.regions }) });
-        toast("Layout duplicated", "ok"); await loadAll();
-      } else if (item.dataset.lact === "delete") {
-        if (!(await confirmModal({ title: `Delete "${sh.name}"?`, message: `Assigned to ${screenUsageCount(sh.id)} screen(s). Deleting clears those assignments and schedule rules referencing this layout.`, confirmLabel: "Delete Layout", danger: true }))) return;
-        await api(`/api/shows/${encodeURIComponent(sh.id)}`, { method: "DELETE" });
-        toast(`Deleted "${sh.name}"`, "ok"); await loadAll();
-      }
+      try {
+        if (item.dataset.lact === "edit") { state.selectedRegionIdx = 0; navigate("layouts", { editingShowId: sh.id }); }
+        else if (item.dataset.lact === "dup") {
+          await api("/api/shows", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: `${sh.name} (Copy)`, canvas_width: sh.canvas_width, canvas_height: sh.canvas_height, background_color: sh.background_color || "#000000", regions: sh.regions }) });
+          toast("Layout duplicated", "ok"); await loadAll();
+        } else if (item.dataset.lact === "delete") {
+          if (!(await confirmModal({ title: `Delete "${sh.name}"?`, message: `Assigned to ${screenUsageCount(sh.id)} screen(s). Deleting clears those assignments and schedule rules referencing this layout.`, confirmLabel: "Delete Layout", danger: true }))) return;
+          await api(`/api/shows/${encodeURIComponent(sh.id)}`, { method: "DELETE" });
+          toast(`Deleted "${sh.name}"`, "ok"); await loadAll();
+        }
+      } catch (err) { toast(err.message, "err"); }
     }));
   }
 
-  // Page-level drag-and-drop upload while on Media view
+  // Page-level drag-and-drop upload while on Media view (ignored when modal is open)
   let dragDepth = 0;
   let overlayEl = null;
   document.addEventListener("dragenter", (e) => {
-    if (state.view !== "media" || state.editingMediaId || !e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
+    const modal = document.getElementById("modal-backdrop");
+    if (state.view !== "media" || state.editingMediaId || (modal && !modal.classList.contains("hidden")) || !e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
     dragDepth++;
     if (!overlayEl) { overlayEl = document.createElement("div"); overlayEl.className = "page-drop-overlay"; overlayEl.textContent = "Drop files to upload to OnDeck Media"; document.body.appendChild(overlayEl); }
   });
@@ -1182,8 +1260,10 @@
     e.preventDefault(); dragDepth = 0; overlayEl.remove(); overlayEl = null;
     const dropped = Array.from(e.dataTransfer.files || []);
     if (!dropped.length) return;
-    for (const f of dropped) { const fd = new FormData(); fd.append("file", f); await api("/api/media/upload", { method: "POST", body: fd }); }
-    toast(`Uploaded ${dropped.length} file(s)`, "ok"); await loadAll();
+    try {
+      for (const f of dropped) { const fd = new FormData(); fd.append("file", f); await api("/api/media/upload", { method: "POST", body: fd }); }
+      toast(`Uploaded ${dropped.length} file(s)`, "ok"); await loadAll();
+    } catch (err) { toast(`Upload failed: ${err.message}`, "err"); }
   });
 
   O.views.renderMedia = renderMedia;

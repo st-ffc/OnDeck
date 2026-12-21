@@ -1,7 +1,7 @@
 [Unit]
 Description=OnDeck Digital Signage Player Agent
-After=network-online.target systemd-user-sessions.service
-Wants=network-online.target
+After=network-online.target systemd-user-sessions.service seatd.service
+Wants=network-online.target seatd.service
 Conflicts=digital-signage.service getty@tty3.service
 
 [Service]

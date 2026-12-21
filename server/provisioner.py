@@ -1,6 +1,8 @@
 """Zero-touch Raspberry Pi provisioning bundle generator for Windows SD card flashing."""
 
 import base64
+import base64
+import ipaddress
 import io
 import json
 import re
@@ -11,7 +13,7 @@ import uuid
 import zipfile
 from typing import Any, Dict, Optional
 
-from . import config
+from . import config, sanitize
 
 # Pi 4B BCM43455 Wi-Fi/BT NVRAM firmware configuration
 FIRMWARE_B64 = """
@@ -128,17 +130,67 @@ def _build_wpa_supplicant(ssid: str, psk: str) -> str:
     )
 
 
+_SCREEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_TZ_RE = re.compile(r"^[A-Za-z0-9_/+.-]{1,64}$")
+
+
+def _b64_text(txt: str) -> str:
+    return base64.b64encode(txt.encode("utf-8")).decode("ascii")
+
+
+def _no_ctrl(val: str, field: str, max_len: int = 256) -> str:
+    s = str(val or "")
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise ValueError(f"{field} must not contain control characters or newlines")
+    if len(s) > max_len:
+        raise ValueError(f"{field} is too long (max {max_len} chars)")
+    return s
+
+
+def _validate_screen_id(sid: str) -> str:
+    s = str(sid or "").strip()
+    if not _SCREEN_ID_RE.match(s):
+        raise ValueError("Invalid screen_id (use letters, digits, ., _, -)")
+    return s
+
+
+def _validate_ip_or_cidr(val: str, field: str, allow_cidr: bool = False) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if allow_cidr and "/" in s:
+        ipaddress.ip_network(s, strict=False)
+        return s
+    ipaddress.ip_address(s)
+    return s
+
+
+def _validate_dns_list(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    parts = [p.strip() for p in re.split(r"[,;\s]+", s) if p.strip()]
+    for p in parts:
+        ipaddress.ip_address(p)
+    return ";".join(parts) + ";"
+
+
 def _build_nmconnection_wifi(ssid: str, psk: str, static_ip: str = "", gateway: str = "", dns: str = "") -> str:
-    conn_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ondeck-wifi-{ssid}"))
+    clean_ssid = _no_ctrl(ssid, "wifi_ssid", 64)
+    clean_psk = _no_ctrl(psk, "wifi_psk", 128)
+    conn_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ondeck-wifi-{clean_ssid}"))
     ipv4_block = "[ipv4]\nmethod=auto\n"
     if static_ip:
-        addr_line = static_ip if "/" in static_ip else f"{static_ip}/24"
-        ipv4_block = f"[ipv4]\nmethod=manual\naddress1={addr_line}" + (f",{gateway}" if gateway else "") + "\n"
-        if dns:
-            ipv4_block += f"dns={dns.replace(' ', ';').replace(',', ';')};\n"
+        addr = _validate_ip_or_cidr(static_ip, "static_ip", allow_cidr=True)
+        addr_line = addr if "/" in addr else f"{addr}/24"
+        gw = _validate_ip_or_cidr(gateway, "gateway", allow_cidr=False)
+        dns_line = _validate_dns_list(dns)
+        ipv4_block = f"[ipv4]\nmethod=manual\naddress1={addr_line}" + (f",{gw}" if gw else "") + "\n"
+        if dns_line:
+            ipv4_block += f"dns={dns_line}\n"
     return (
         "[connection]\n"
-        f"id=ondeck-wifi\n"
+        "id=ondeck-wifi\n"
         f"uuid={conn_uuid}\n"
         "type=wifi\n"
         "interface-name=wlan0\n"
@@ -146,11 +198,11 @@ def _build_nmconnection_wifi(ssid: str, psk: str, static_ip: str = "", gateway: 
         "autoconnect-priority=100\n\n"
         "[wifi]\n"
         "mode=infrastructure\n"
-        f"ssid={ssid}\n"
+        f"ssid={clean_ssid}\n"
         "band=a\n\n"
         "[wifi-security]\n"
         "key-mgmt=wpa-psk\n"
-        f"psk={psk}\n\n"
+        f"psk={clean_psk}\n\n"
         f"{ipv4_block}\n"
         "[ipv6]\n"
         "method=auto\n"
@@ -158,9 +210,11 @@ def _build_nmconnection_wifi(ssid: str, psk: str, static_ip: str = "", gateway: 
 
 
 def _build_nmconnection_eth(static_ip: str, gateway: str, dns: str) -> str:
-    conn_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ondeck-eth-{static_ip}"))
-    addr_line = static_ip if "/" in static_ip else f"{static_ip}/24"
-    dns_line = f"dns={dns.replace(' ', ';').replace(',', ';')};\n" if dns else ""
+    addr = _validate_ip_or_cidr(static_ip, "static_ip", allow_cidr=True)
+    gw = _validate_ip_or_cidr(gateway, "gateway", allow_cidr=False)
+    dns_line = _validate_dns_list(dns)
+    conn_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ondeck-eth-{addr}"))
+    addr_line = addr if "/" in addr else f"{addr}/24"
     return (
         "[connection]\n"
         "id=ondeck-eth\n"
@@ -171,35 +225,41 @@ def _build_nmconnection_eth(static_ip: str, gateway: str, dns: str) -> str:
         "autoconnect-priority=100\n\n"
         "[ipv4]\n"
         "method=manual\n"
-        f"address1={addr_line}" + (f",{gateway}" if gateway else "") + "\n"
-        f"{dns_line}\n"
-        "[ipv6]\n"
+        f"address1={addr_line}" + (f",{gw}" if gw else "") + "\n"
+        + (f"dns={dns_line}\n" if dns_line else "")
+        + "\n[ipv6]\n"
         "method=auto\n"
     )
 
 
-def _build_snmpd_conf(location: str, sys_name: str) -> str:
+def _build_snmpd_conf(location: str, sys_name: str, community: str = "", allow_cidr: str = "default") -> str:
     clean_loc = location.replace('"', "").replace("\r", " ").replace("\n", " ").strip()
     clean_name = sys_name.replace('"', "").replace("\r", " ").replace("\n", " ").strip()
-    return (
-        "agentAddress udp:161,udp6:[::]:161\n"
-        f'sysLocation "{clean_loc}"\n'
-        f'sysName "{clean_name}"\n'
-        "sysContact IT Support\n"
-        "view systemonly included .1.3.6.1.2.1.1\n"
-        "view systemonly included .1.3.6.1.2.1.25.1\n"
-        "rocommunity public default\n"
-        "rocommunity6 public default -V systemonly\n"
-    )
+    lines = [
+        "agentAddress udp:161,udp6:[::]:161",
+        f'sysLocation "{clean_loc}"',
+        f'sysName "{clean_name}"',
+        "sysContact IT Support",
+        "view systemonly included .1.3.6.1.2.1.1",
+        "view systemonly included .1.3.6.1.2.1.25.1",
+    ]
+    comm = _no_ctrl(community, "snmp_community", 64).strip() if community else ""
+    src = _no_ctrl(allow_cidr or "default", "snmp_allow_cidr", 64).strip()
+    if comm:
+        lines.append(f"rocommunity {comm} {src}")
+        lines.append(f"rocommunity6 {comm} {src} -V systemonly")
+    return "\n".join(lines) + "\n"
 
 
 def generate_firstrun_sh(cfg: Dict[str, Any]) -> str:
     hostname = validate_hostname(cfg["hostname"])
     admin_user = validate_admin_user(cfg.get("admin_user") or "ondeck")
     tz = (cfg.get("timezone") or config.TIMEZONE).strip()
+    if not _TZ_RE.match(tz):
+        raise ValueError("Invalid timezone")
     net_mode = cfg.get("network_mode") or "ethernet"
-    pubkey = (cfg.get("admin_ssh_pubkey") or cfg.get("librenms_ssh_pubkey") or config.ADMIN_SSH_PUBKEY).strip()
-    pw_hash = (cfg.get("admin_password_hash") or "").strip()
+    pubkey = _no_ctrl((cfg.get("admin_ssh_pubkey") or cfg.get("librenms_ssh_pubkey") or config.ADMIN_SSH_PUBKEY).strip(), "ssh_pubkey", 2048)
+    pw_hash = _no_ctrl((cfg.get("admin_password_hash") or "").strip(), "admin_password_hash", 256)
     lock_pw = bool(cfg.get("lock_admin_password"))
 
     if lock_pw:
@@ -211,8 +271,8 @@ def generate_firstrun_sh(cfg: Dict[str, Any]) -> str:
 
     net_block = ""
     if net_mode == "wifi":
-        ssid = (cfg.get("wifi_ssid") or config.DEFAULT_WIFI_SSID).strip()
-        psk = cfg.get("wifi_psk") or ""
+        ssid = _no_ctrl((cfg.get("wifi_ssid") or config.DEFAULT_WIFI_SSID).strip(), "wifi_ssid", 64)
+        psk = _no_ctrl(cfg.get("wifi_psk") or "", "wifi_psk", 128)
         nm_wifi = _build_nmconnection_wifi(
             ssid, psk,
             static_ip=(cfg.get("static_ip") or "").strip(),
@@ -220,19 +280,15 @@ def generate_firstrun_sh(cfg: Dict[str, Any]) -> str:
             dns=(cfg.get("dns") or "").strip(),
         )
         wpa_cfg = _build_wpa_supplicant(ssid, psk)
-        net_block = f"""# Configure Wi-Fi (NetworkManager + wpa_supplicant fallback)
+        net_block = f"""# Configure Wi-Fi (NetworkManager + wpa_supplicant fallback, base64-safe)
 if command -v rfkill >/dev/null 2>&1; then
   rfkill unblock wifi || true
 fi
 mkdir -p /etc/NetworkManager/system-connections
-cat << 'NM_EOF' > /etc/NetworkManager/system-connections/ondeck-wifi.nmconnection
-{nm_wifi.rstrip()}
-NM_EOF
+echo {shlex.quote(_b64_text(nm_wifi))} | base64 -d > /etc/NetworkManager/system-connections/ondeck-wifi.nmconnection
 chmod 600 /etc/NetworkManager/system-connections/ondeck-wifi.nmconnection
 mkdir -p /etc/wpa_supplicant
-cat << 'WPA_EOF' > /etc/wpa_supplicant/wpa_supplicant.conf
-{wpa_cfg.rstrip()}
-WPA_EOF
+echo {shlex.quote(_b64_text(wpa_cfg))} | base64 -d > /etc/wpa_supplicant/wpa_supplicant.conf
 chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
 if command -v iw >/dev/null 2>&1; then
   iw reg set US || true
@@ -249,11 +305,9 @@ fi
             (cfg.get("gateway") or "").strip(),
             (cfg.get("dns") or "").strip(),
         )
-        net_block = f"""# Configure Static Ethernet (NetworkManager)
+        net_block = f"""# Configure Static Ethernet (NetworkManager, base64-safe)
 mkdir -p /etc/NetworkManager/system-connections
-cat << 'NM_EOF' > /etc/NetworkManager/system-connections/ondeck-eth.nmconnection
-{nm_eth.rstrip()}
-NM_EOF
+echo {shlex.quote(_b64_text(nm_eth))} | base64 -d > /etc/NetworkManager/system-connections/ondeck-eth.nmconnection
 chmod 600 /etc/NetworkManager/system-connections/ondeck-eth.nmconnection
 """
 
@@ -361,15 +415,37 @@ exit 0
 
 
 def generate_firstboot_sh(cfg: Dict[str, Any]) -> str:
-    server_url = (cfg.get("server_url") or config.PUBLIC_URL).rstrip("/")
-    screen_id = (cfg.get("screen_id") or "").strip()
+    server_url = sanitize.validate_http_url(cfg.get("server_url") or config.PUBLIC_URL, allow_empty=False).rstrip("/")
+    screen_id = _validate_screen_id(cfg.get("screen_id") or "")
     rotation = (cfg.get("rotation") or "normal").strip().lower()
     if rotation not in ("normal", "left", "right", "inverted"):
         rotation = "normal"
     snmp_loc = (cfg.get("snmp_location") or cfg.get("name") or screen_id).strip()
     snmp_name = (cfg.get("snmp_name") or cfg.get("hostname") or screen_id).strip()
+    snmp_comm = (cfg.get("snmp_community") if cfg.get("snmp_community") is not None else config.SNMP_COMMUNITY) or ""
+    snmp_allow = (cfg.get("snmp_allow_cidr") or config.SNMP_ALLOW_CIDR or "default").strip()
     firmware_txt = base64.b64decode("".join(FIRMWARE_B64.split())).decode("utf-8")
-    snmp_conf = _build_snmpd_conf(snmp_loc, snmp_name)
+    snmp_conf = _build_snmpd_conf(snmp_loc, snmp_name, community=snmp_comm, allow_cidr=snmp_allow)
+
+    agent_cfg: Dict[str, Any] = {
+        "server_url": server_url,
+        "screen_id": screen_id,
+        "cache_dir": "/var/lib/ondeck/cache",
+        "chromium_profile_dir": "/var/lib/ondeck/chromium",
+        "local_port": 8787,
+        "sync_interval_sec": 30,
+        "heartbeat_interval_sec": 30,
+        "auto_update": True,
+        "update_check_interval_sec": 300,
+        "launch_kiosk": True,
+        "vt": "vt3",
+        "display": ":0",
+        "rotation": rotation,
+        "mute_audio": True,
+        "sound_output": "muted",
+    }
+    if cfg.get("device_token"):
+        agent_cfg["device_token"] = str(cfg["device_token"])
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -485,11 +561,9 @@ systemctl enable --now seatd >/dev/null 2>&1 || true
 CHROMIUM_BIN="/usr/bin/chromium"
 [ -x "$CHROMIUM_BIN" ] || CHROMIUM_BIN="/usr/bin/chromium-browser"
 
-# Configure SNMP daemon
+# Configure SNMP daemon (base64-safe; community omitted unless explicitly configured)
 mkdir -p /etc/snmp
-cat << 'SNMP_EOF' > /etc/snmp/snmpd.conf
-{snmp_conf.rstrip()}
-SNMP_EOF
+echo {shlex.quote(_b64_text(snmp_conf))} | base64 -d > /etc/snmp/snmpd.conf
 chmod 600 /etc/snmp/snmpd.conf
 systemctl enable snmpd >/dev/null 2>&1 || true
 systemctl restart snmpd >/dev/null 2>&1 || true
@@ -500,27 +574,18 @@ install -D -m 0755 "$PAYLOAD_DIR/agent.py" /opt/ondeck-agent/agent.py
 install -D -m 0755 "$PAYLOAD_DIR/ondeck-switch" /usr/local/bin/ondeck-switch
 install -D -m 0644 "$PAYLOAD_DIR/ondeck-agent.service" /etc/systemd/system/ondeck-agent.service
 
-cat << EOF > /etc/ondeck-agent/config.json
-{{
-  "server_url": "{server_url}",
-  "screen_id": "{screen_id}",
-  "cache_dir": "/var/lib/ondeck/cache",
-  "chromium_profile_dir": "/var/lib/ondeck/chromium",
-  "local_port": 8787,
-  "sync_interval_sec": 30,
-  "heartbeat_interval_sec": 30,
-  "auto_update": true,
-  "update_check_interval_sec": 300,
-  "launch_kiosk": true,
-  "vt": "vt3",
-  "display": ":0",
-  "rotation": "{rotation}",
-  "mute_audio": true,
-  "sound_output": "muted",
-  "chromium_bin": "$CHROMIUM_BIN"
-}}
-EOF
-chmod 0644 /etc/ondeck-agent/config.json
+python3 - "$CHROMIUM_BIN" {shlex.quote(_b64_text(json.dumps(agent_cfg)))} << 'PYEOF'
+import base64, json, os, sys
+cfg = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+cfg["chromium_bin"] = sys.argv[1]
+p = "/etc/ondeck-agent/config.json"
+tmp = p + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, p)
+PYEOF
 # Mute ALSA audio by default (signage plays silent)
 amixer sset HDMI 0% mute >/dev/null 2>&1 || amixer sset PCM 0% mute >/dev/null 2>&1 || true
 
@@ -567,18 +632,20 @@ def generate_cloud_init_user_data(cfg: Dict[str, Any]) -> str:
     hostname = validate_hostname(cfg["hostname"])
     admin_user = validate_admin_user(cfg.get("admin_user") or "ondeck")
     tz = (cfg.get("timezone") or config.TIMEZONE).strip()
-    pubkey = (cfg.get("admin_ssh_pubkey") or cfg.get("librenms_ssh_pubkey") or config.ADMIN_SSH_PUBKEY).strip()
-    pw_hash = (cfg.get("admin_password_hash") or "").strip()
+    if not _TZ_RE.match(tz):
+        raise ValueError("Invalid timezone")
+    pubkey = _no_ctrl((cfg.get("admin_ssh_pubkey") or cfg.get("librenms_ssh_pubkey") or config.ADMIN_SSH_PUBKEY).strip(), "ssh_pubkey", 2048)
+    pw_hash = _no_ctrl((cfg.get("admin_password_hash") or "").strip(), "admin_password_hash", 256)
     lock_pw = bool(cfg.get("lock_admin_password"))
 
     lines = [
         "#cloud-config",
-        f"hostname: {hostname}",
-        f"timezone: {tz}",
+        f"hostname: {json.dumps(hostname)}",
+        f"timezone: {json.dumps(tz)}",
         "ssh_pwauth: false" if lock_pw else "ssh_pwauth: true",
         "users:",
         "  - default",
-        f"  - name: {admin_user}",
+        f"  - name: {json.dumps(admin_user)}",
         "    groups: [sudo, video, audio, render, input]",
         "    shell: /bin/bash",
         '    sudo: "ALL=(ALL) NOPASSWD:ALL"',
@@ -586,11 +653,11 @@ def generate_cloud_init_user_data(cfg: Dict[str, Any]) -> str:
     if lock_pw:
         lines.append("    lock_passwd: true")
     elif pw_hash:
-        lines.append(f'    passwd: "{pw_hash}"')
+        lines.append(f"    passwd: {json.dumps(pw_hash)}")
         lines.append("    lock_passwd: false")
     if pubkey:
         lines.append("    ssh_authorized_keys:")
-        lines.append(f'      - "{pubkey}"')
+        lines.append(f"      - {json.dumps(pubkey)}")
     lines.extend([
         "runcmd:",
         "  - [bash, -c, 'mkdir -p /root/.ssh && [ -n \"$1\" ] && echo \"$1\" >> /root/.ssh/authorized_keys && sort -u /root/.ssh/authorized_keys -o /root/.ssh/authorized_keys && chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys', _, " + json.dumps(pubkey) + "]",
@@ -662,8 +729,8 @@ def build_windows_bundle_zip(cfg: Dict[str, Any]) -> bytes:
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # Windows launcher & GUI script (keep CRLF friendly or standard UTF-8)
-        cmd_bytes = (config.PROVISION_DIR / "Launch-OnDeck-Provisioner.cmd").read_bytes()
+        # Windows launcher (CRLF enforced) & GUI script (7-bit ASCII)
+        cmd_bytes = (config.PROVISION_DIR / "Launch-OnDeck-Provisioner.cmd").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         ps1_bytes = (config.PROVISION_DIR / "OnDeck-Pi-Provisioner.ps1").read_bytes()
         zf.writestr("Launch-OnDeck-Provisioner.cmd", cmd_bytes)
         zf.writestr("OnDeck-Pi-Provisioner.ps1", ps1_bytes)

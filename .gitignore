@@ -16,6 +16,7 @@ migration/
 .env.local
 
 # Site-specific live deployment manifests & one-off migration scripts
+k8s/10-pvc.yaml
 k8s/20-deployment.yaml
 k8s/40-ingress.yaml
 k8s/deploy.sh

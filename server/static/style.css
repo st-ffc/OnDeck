@@ -1482,7 +1482,9 @@ table.plain-table tr:last-child td { border-bottom: none; }
 }
 @media (max-width: 820px) {
   .sidebar { width: 62px; }
-  .brand-text, .nav-item span, .nav-sub, .nav-chevron, .sidebar-footer { display: none; }
+  .brand-text, .nav-item span:not(.nav-badge-alert), .nav-sub, .nav-chevron, .sidebar-footer { display: none; }
+  .nav-item { position: relative; justify-content: center; }
+  .nav-badge-alert { position: absolute; top: 4px; right: 6px; padding: 0 4px; font-size: 9px; min-width: 14px; }
   .dash-bento, .dash-bottom-row, .dash-bottom-pair, .form-grid, .yd-form-row { grid-template-columns: 1fr; }
   .yd-form-label { text-align: left; }
 }

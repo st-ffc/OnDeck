@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Sign In — OnDeck</title>
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=14" />
 </head>
 <body class="login-page">
   <div class="login-card">
@@ -85,12 +85,15 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ username, password }),
           });
+          const rawText = await res.text();
           if (!res.ok) {
             let detail = "Sign in failed. Please check your credentials.";
             try {
-              const j = await res.json();
+              const j = JSON.parse(rawText);
               if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
-            } catch {}
+            } catch {
+              if (rawText.trim()) detail = rawText.trim();
+            }
             showError(detail);
             submitBtn.disabled = false;
             submitBtn.textContent = defaultText;

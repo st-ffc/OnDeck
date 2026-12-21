@@ -3,6 +3,7 @@
   "use strict";
   const O = window.OnDeck;
   const { state, esc, fmtHMS, isMIS, navigate, toast, api, openModal, closeModal, confirmModal, closeAllActionMenus, loadAll } = O;
+  function tzLabel() { return (state.health && state.health.timezone) || "Local"; }
   const DAY_NAMES = O.DAY_NAMES || ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const DAY_LETTERS = O.DAY_LETTERS || ["M", "T", "W", "T", "F", "S", "S"];
   const PALETTE = ["#f26f26", "#2563eb", "#0d9488", "#7c3aed", "#db2777", "#ca8a04", "#059669", "#4f46e5"];
@@ -61,7 +62,7 @@
           <tbody>
             ${scoped.map(s => `
               <tr>
-                <td><button type="button" class="name-link" data-open-sched="${esc(s.id)}">${esc(s.name)}</button><div class="muted">${(s.groups || []).join(", ") || "All"}</div></td>
+                <td><button type="button" class="name-link" data-open-sched="${esc(s.id)}">${esc(s.name)}</button><div class="muted">${(s.groups || []).map(esc).join(", ") || "All"}</div></td>
                 <td>${s.schedule_rule_count ? `<span class="pill pill-orange">${s.schedule_rule_count} rule(s)</span>` : `<span class="muted">0 rules</span>`}</td>
                 <td>${s.default_show_name ? esc(s.default_show_name) : `<span class="muted">None (Idle)</span>`}</td>
                 <td>${s.active_show_name ? `<span class="orange-link">${esc(s.active_show_name)}</span>` : `<span class="muted">Idle</span>`}</td>
@@ -76,7 +77,12 @@
     `;
 
     O.wireMenuToggles && O.wireMenuToggles(el);
-    el.querySelector("#sch-ov-search").addEventListener("input", (e) => { state.schedSearch = e.target.value; renderSchedules(); const n = el.querySelector("#sch-ov-search"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); });
+    el.querySelector("#sch-ov-search").addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.schedSearch = e.target.value; renderSchedules();
+      const n = el.querySelector("#sch-ov-search"); n.focus();
+      if (pos !== null) n.setSelectionRange(pos, pos);
+    });
     el.querySelector("#sch-ov-refresh").addEventListener("click", () => loadAll());
     el.querySelectorAll("[data-open-sched]").forEach(b => b.addEventListener("click", () => navigate("schedules", { scheduleScreenId: b.dataset.openSched })));
     el.querySelectorAll("[data-sact]").forEach(b => b.addEventListener("click", () => {
@@ -98,13 +104,29 @@
 
     function eventsForDate(dateObj) {
       const dayIdx = (dateObj.getDay() + 6) % 7;
+      const prevDayIdx = (dayIdx + 6) % 7;
       const dIso = isoDate(dateObj);
       const out = [];
       rules.forEach(r => {
-        if (r.rule_type === "weekly" && (r.days_of_week || []).includes(dayIdx)) {
+        if (r.rule_type === "weekly") {
+          const days = r.days_of_week || [];
           const [sh, sm] = (r.start_time || "08:00").split(":").map(Number);
           const [eh, em] = (r.end_time || "12:00").split(":").map(Number);
-          out.push({ r, sHr: sh + sm / 60, eHr: eh + em / 60, label: `${r.start_time}–${r.end_time}` });
+          const sHr = sh + sm / 60;
+          const eHr = eh + em / 60;
+          if (sHr <= eHr) {
+            if (days.includes(dayIdx)) {
+              out.push({ r, sHr, eHr, label: `${r.start_time}–${r.end_time}` });
+            }
+          } else {
+            // Overnight window: split across midnight
+            if (days.includes(dayIdx)) {
+              out.push({ r, sHr, eHr: 24, label: `${r.start_time}–24:00 (cont.)` });
+            }
+            if (days.includes(prevDayIdx)) {
+              out.push({ r, sHr: 0, eHr, label: `00:00–${r.end_time} (prev.)` });
+            }
+          }
         } else if (r.rule_type === "once" && r.start_at && r.end_at) {
           const sDate = r.start_at.slice(0, 10), eDate = r.end_at.slice(0, 10);
           if (dIso >= sDate && dIso <= eDate) {
@@ -157,7 +179,7 @@
       }).join("");
       calHtml = `
         <div class="calendar-header ${state.schedViewMode === "day" ? "day-mode" : ""}">
-          <div>PST</div>
+          <div>${esc(tzLabel().split("/").pop().replace(/_/g, " "))}</div>
           ${days.map(d => `<div class="${isSameDay(d, today) ? "is-today" : ""}">${DAY_NAMES[(d.getDay() + 6) % 7]} ${d.getDate()}</div>`).join("")}
         </div>
         <div class="calendar-scroll" id="cal-scroll-area">
@@ -229,7 +251,12 @@
 
     el.querySelector("#sch-back").addEventListener("click", () => navigate("schedules", { resetSchedule: true }));
     el.querySelector("#sch-preview-btn").addEventListener("click", () => O.openPreviewModal(sid));
-    el.querySelector("#sch-push-btn").addEventListener("click", async () => { await api(`/api/screens/${encodeURIComponent(sid)}/push`, { method: "POST" }); toast(`Pushed schedule to ${sc.name}`, "ok"); await loadAll(); });
+    el.querySelector("#sch-push-btn").addEventListener("click", async () => {
+      try {
+        await api(`/api/screens/${encodeURIComponent(sid)}/push`, { method: "POST" });
+        toast(`Pushed schedule to ${sc.name}`, "ok"); await loadAll();
+      } catch (err) { toast(err.message, "err"); }
+    });
     el.querySelector("#sch-add-btn").addEventListener("click", () => openScheduleRuleModal(null, sid));
     el.querySelector("#sch-today").addEventListener("click", () => { state.schedAnchorDate = new Date(); renderScheduleEditor(el); });
     el.querySelector("#sch-prev").addEventListener("click", () => {
@@ -257,8 +284,10 @@
     el.querySelectorAll("[data-toggle-rule]").forEach(cb => cb.addEventListener("change", async (e) => {
       e.stopPropagation();
       const r = state.schedules.find(x => x.id === Number(cb.dataset.toggleRule)); if (!r) return;
-      await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...r, enabled: cb.checked }) });
-      await loadAll();
+      try {
+        await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...r, enabled: cb.checked }) });
+        await loadAll();
+      } catch (err) { toast(err.message, "err"); cb.checked = !cb.checked; }
     }));
     // Click empty slot to create event
     el.querySelectorAll("[data-slot-date]").forEach(col => col.addEventListener("click", (e) => {
@@ -271,7 +300,7 @@
         st = `${String(hr).padStart(2, "0")}:00`;
         en = `${String(hr + 2).padStart(2, "0")}:00`;
       }
-      openScheduleRuleModal(null, sid, { days_of_week: [dayIdx], start_time: st, end_time: en, start_at: `${dStr}T${st}:00-08:00`, end_at: `${dStr}T${en}:00-08:00` });
+      openScheduleRuleModal(null, sid, { days_of_week: [dayIdx], start_time: st, end_time: en, start_at: `${dStr}T${st}:00`, end_at: `${dStr}T${en}:00` });
     }));
     // Drag-to-reorder priority in Events List
     let dragIdx = null;
@@ -284,26 +313,32 @@
         if (dragIdx === null || dragIdx === toIdx) return;
         const [moved] = rules.splice(dragIdx, 1); rules.splice(toIdx, 0, moved);
         dragIdx = null;
-        for (let i = 0; i < rules.length; i++) {
-          const pri = Math.max(10, 100 - i * 10);
-          if (rules[i].priority !== pri) {
-            await api(`/api/schedules/${rules[i].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...rules[i], priority: pri }) });
+        try {
+          for (let i = 0; i < rules.length; i++) {
+            const pri = (rules.length - i) * 10;
+            if (rules[i].priority !== pri) {
+              await api(`/api/schedules/${rules[i].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...rules[i], priority: pri }) });
+            }
           }
-        }
-        toast("Updated event priority order", "ok"); await loadAll();
+          toast("Updated event priority order", "ok"); await loadAll();
+        } catch (err) { toast(`Priority update failed: ${err.message}`, "err"); }
       });
     });
   }
 
   function openScheduleRuleModal(rule, defaultScreenId, prefill = {}) {
+    if (!state.shows.length) {
+      toast("Create a Show / Layout first before adding a schedule event.", "err");
+      return;
+    }
     const isEdit = Boolean(rule);
     const todayStr = isoDate(new Date());
     const r = rule ? JSON.parse(JSON.stringify(rule)) : {
       screen_id: defaultScreenId, name: "", rule_type: "weekly",
       days_of_week: prefill.days_of_week || [0, 1, 2, 3, 4],
       start_time: prefill.start_time || "11:00", end_time: prefill.end_time || "15:00",
-      start_at: prefill.start_at || `${todayStr}T09:00:00-08:00`,
-      end_at: prefill.end_at || `${todayStr}T17:00:00-08:00`,
+      start_at: prefill.start_at || `${todayStr}T09:00:00`,
+      end_at: prefill.end_at || `${todayStr}T17:00:00`,
       show_id: state.shows[0]?.id || "", priority: 20, enabled: true,
     };
 
@@ -343,7 +378,7 @@
               <div class="form-field"><label>End Time</label><input type="time" class="input" id="sr-en" value="${esc((r.end_at || "17:00").slice(11, 16) || "17:00")}" /></div>
             </div>
           `}
-          <div class="muted" style="font-size:11.5px;">Runs on the screens' local time zone (America/Los_Angeles).</div>
+          <div class="muted" style="font-size:11.5px;">Runs on the screens' local time zone (${esc(tzLabel())}).</div>
         `,
         footerHtml: `
           ${isEdit ? `<button type="button" class="btn-link-danger" id="sr-del" style="margin-right:auto;">Delete Event</button>` : ""}
@@ -354,6 +389,18 @@
           body.querySelector("#sr-name").addEventListener("input", (e) => { r.name = e.target.value; });
           body.querySelector("#sr-show").addEventListener("change", (e) => { r.show_id = e.target.value; });
           body.querySelector("#sr-pri").addEventListener("change", (e) => { r.priority = parseInt(e.target.value, 10) || 20; });
+          const stEl = body.querySelector("#sr-st"), enEl = body.querySelector("#sr-en");
+          const sdEl = body.querySelector("#sr-sd"), edEl = body.querySelector("#sr-ed");
+          if (r.rule_type === "weekly") {
+            if (stEl) stEl.addEventListener("input", () => { r.start_time = stEl.value; });
+            if (enEl) enEl.addEventListener("input", () => { r.end_time = enEl.value; });
+          } else {
+            const syncOnce = () => {
+              if (sdEl && stEl) r.start_at = `${sdEl.value}T${stEl.value}:00`;
+              if (edEl && enEl) r.end_at = `${edEl.value}T${enEl.value}:00`;
+            };
+            [sdEl, stEl, edEl, enEl].filter(Boolean).forEach(x => { x.addEventListener("input", syncOnce); x.addEventListener("change", syncOnce); });
+          }
           body.querySelector("#sr-preset").addEventListener("change", (e) => {
             const p = e.target.value;
             if (p === "once") r.rule_type = "once";
@@ -384,8 +431,8 @@
               days_of_week: r.rule_type === "weekly" ? (r.days_of_week || []) : null,
               start_time: r.rule_type === "weekly" ? body.querySelector("#sr-st").value : null,
               end_time: r.rule_type === "weekly" ? body.querySelector("#sr-en").value : null,
-              start_at: r.rule_type === "once" ? `${body.querySelector("#sr-sd").value}T${body.querySelector("#sr-st").value}:00-08:00` : null,
-              end_at: r.rule_type === "once" ? `${body.querySelector("#sr-ed").value}T${body.querySelector("#sr-en").value}:00-08:00` : null,
+              start_at: r.rule_type === "once" ? `${body.querySelector("#sr-sd").value}T${body.querySelector("#sr-st").value}:00` : null,
+              end_at: r.rule_type === "once" ? `${body.querySelector("#sr-ed").value}T${body.querySelector("#sr-en").value}:00` : null,
             };
             if (!payload.name) return toast("Event name required.", "err");
             try {
@@ -397,7 +444,9 @@
           const db = ft.querySelector("#sr-del");
           if (db) db.addEventListener("click", async () => {
             if (!(await confirmModal({ title: `Delete "${r.name}"?`, message: "Remove this event from the schedule?", confirmLabel: "Delete", danger: true }))) return;
-            await api(`/api/schedules/${r.id}`, { method: "DELETE" }); closeModal(); toast("Deleted event", "ok"); await loadAll();
+            try {
+              await api(`/api/schedules/${r.id}`, { method: "DELETE" }); closeModal(); toast("Deleted event", "ok"); await loadAll();
+            } catch (err) { toast(err.message, "err"); }
           });
         },
       });
@@ -497,6 +546,10 @@
 
   function openBroadcastWizard(preselectedAlertId = null) {
     if (!isMIS()) return;
+    if (!state.alerts.length) {
+      toast("No alert types configured yet. Click '+ New Alert' to create one.", "err");
+      return;
+    }
     let step = preselectedAlertId ? 2 : 1;
     let chosenAlert = state.alerts.find(a => a.id === preselectedAlertId) || state.alerts[0] || null;
     let chosenGroupId = chosenAlert ? chosenAlert.target_group_id : null;
@@ -604,6 +657,88 @@
     draw();
   }
 
+  function openCreateAlertModal() {
+    openModal({
+      title: "New Emergency Alert Type",
+      bodyHtml: `
+        <div class="form-field"><label>Alert Name*</label><input class="input" id="ca-name" placeholder="e.g. Severe Weather Alert" /></div>
+        <div class="form-field"><label>Headline</label><input class="input" id="ca-head" placeholder="Shown on status banners" /></div>
+        <div class="form-field"><label>Target URL (http/https)*</label><input class="input" id="ca-url" placeholder="https://alerts.example.com/banner" /></div>
+        <div class="form-grid">
+          <div class="form-field"><label>Default Duration (minutes)</label><input type="number" class="input" id="ca-dur" value="240" min="1" max="10080" /></div>
+          <div class="form-field"><label>Default Target Group</label>
+            <select class="select" id="ca-grp"><option value="">(None / All assigned screens)</option>${state.groups.map(g => `<option value="${esc(g.yodeck_group_id ?? g.id)}">${esc(g.name)}</option>`).join("")}</select>
+          </div>
+        </div>
+      `,
+      footerHtml: `<button class="btn btn-gray" id="ca-cancel">Cancel</button><button class="btn btn-primary" id="ca-save">Create Alert</button>`,
+      onMount: (body, ft) => {
+        ft.querySelector("#ca-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#ca-save").addEventListener("click", async () => {
+          const name = body.querySelector("#ca-name").value.trim();
+          const default_url = body.querySelector("#ca-url").value.trim();
+          if (!name || !default_url) return toast("Name and URL are required.", "err");
+          const gv = body.querySelector("#ca-grp").value;
+          try {
+            await api("/api/alerts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name,
+                headline: body.querySelector("#ca-head").value.trim() || name,
+                default_url,
+                default_duration: Math.max(10, (parseInt(body.querySelector("#ca-dur").value, 10) || 240) * 60),
+                target_group_id: gv ? Number(gv) : null,
+              }),
+            });
+            closeModal(); toast(`Created alert "${name}"`, "ok"); await loadAll();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  function openCreateGroupModal() {
+    openModal({
+      title: "New Broadcast Group",
+      size: "wide",
+      bodyHtml: `
+        <div class="form-grid">
+          <div class="form-field"><label>Group Name*</label><input class="input" id="cg-name" placeholder="e.g. Main Lobby" /></div>
+          <div class="form-field"><label>Key (optional)</label><input class="input" id="cg-key" placeholder="auto-generated" /></div>
+        </div>
+        <div class="form-field"><label>Description</label><input class="input" id="cg-desc" placeholder="Optional description" /></div>
+        <div class="form-field"><label>Member Screens</label>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;max-height:280px;overflow-y:auto;">
+            ${state.screens.map(s => `<label class="day-check"><input type="checkbox" class="cg-cb" value="${esc(s.id)}" /> ${esc(s.name)}</label>`).join("") || `<div class="muted">No screens registered yet.</div>`}
+          </div>
+        </div>
+      `,
+      footerHtml: `<button class="btn btn-gray" id="cg-cancel">Cancel</button><button class="btn btn-primary" id="cg-save">Create Group</button>`,
+      onMount: (body, ft) => {
+        ft.querySelector("#cg-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#cg-save").addEventListener("click", async () => {
+          const name = body.querySelector("#cg-name").value.trim();
+          if (!name) return toast("Group name is required.", "err");
+          const sids = Array.from(body.querySelectorAll(".cg-cb:checked")).map(c => c.value);
+          try {
+            await api("/api/groups", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name,
+                key: body.querySelector("#cg-key").value.trim() || null,
+                description: body.querySelector("#cg-desc").value.trim(),
+                screen_ids: sids,
+              }),
+            });
+            closeModal(); toast(`Created group "${name}"`, "ok"); await loadAll();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
   function openEditGroupModal(g) {
     const memberSet = new Set(g.screen_ids || []);
     openModal({
@@ -617,13 +752,22 @@
           </div>
         </div>
       `,
-      footerHtml: `<button class="btn btn-gray" id="eg-cancel">Cancel</button><button class="btn btn-primary" id="eg-save">Save Group</button>`,
+      footerHtml: `<button class="btn-link-danger" id="eg-del" style="margin-right:auto;">Delete Group</button><button class="btn btn-gray" id="eg-cancel">Cancel</button><button class="btn btn-primary" id="eg-save">Save Group</button>`,
       onMount: (body, ft) => {
         ft.querySelector("#eg-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#eg-del").addEventListener("click", async () => {
+          if (!(await confirmModal({ title: `Delete group "${g.name}"?`, message: "Screens will remain registered.", confirmLabel: "Delete Group", danger: true }))) return;
+          try {
+            await api(`/api/groups/${encodeURIComponent(g.key)}`, { method: "DELETE" });
+            closeModal(); toast(`Deleted group "${g.name}"`, "ok"); await loadAll();
+          } catch (err) { toast(err.message, "err"); }
+        });
         ft.querySelector("#eg-save").addEventListener("click", async () => {
           const sids = Array.from(body.querySelectorAll(".eg-cb:checked")).map(c => c.value);
-          await api(`/api/groups/${encodeURIComponent(g.key)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: body.querySelector("#eg-name").value.trim(), screen_ids: sids }) });
-          closeModal(); toast(`Saved group "${g.name}"`, "ok"); await loadAll();
+          try {
+            await api(`/api/groups/${encodeURIComponent(g.key)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: body.querySelector("#eg-name").value.trim(), screen_ids: sids }) });
+            closeModal(); toast(`Saved group "${g.name}"`, "ok"); await loadAll();
+          } catch (err) { toast(err.message, "err"); }
         });
       },
     });
@@ -637,6 +781,7 @@
         <div class="toolbar">
           <div class="toolbar-left"><span class="muted">Instant full-screen takeover alerts with Yodeck API v2 compatibility</span></div>
           <div class="toolbar-right">
+            <button type="button" class="btn" id="al-new-btn">+ New Alert</button>
             <button type="button" class="btn btn-primary" id="al-wiz-btn">Broadcast Emergency Alert</button>
             <button type="button" class="btn btn-danger" id="al-clear-all">Stop All Active</button>
           </div>
@@ -645,7 +790,7 @@
           <table class="yd-table">
             <thead><tr><th>Alert</th><th>Headline</th><th>Target</th><th>Status</th><th style="text-align:right;">Actions</th></tr></thead>
             <tbody>
-              ${state.alerts.map(a => {
+              ${state.alerts.length ? state.alerts.map(a => {
                 const grp = a.target_group_id ? O.groupById(a.target_group_id) : null;
                 const tgt = grp ? `${grp.name} (${grp.screen_ids.length} screens)` : `${(a.target_screen_ids || []).length} screen(s)`;
                 const rem = a.active && a.end_time ? fmtHMS((Date.parse(a.end_time) - Date.now()) / 1000) : "";
@@ -659,25 +804,30 @@
                       <button type="button" class="btn btn-sm" data-al-trans="${a.id}">Transitions</button>
                       <button type="button" class="btn btn-sm btn-primary" data-trig-wiz="${a.id}">Broadcast...</button>
                       ${a.active ? `<button type="button" class="btn btn-sm btn-danger" data-stop-one="${a.id}">Stop</button>` : ""}
+                      <button type="button" class="btn btn-sm btn-danger" data-del-al="${a.id}">Delete</button>
                     </td>
                   </tr>`;
-              }).join("")}
+              }).join("") : `<tr><td colspan="5" class="muted" style="text-align:center;padding:28px;">No alert types configured yet. Click <strong>+ New Alert</strong> to add one.</td></tr>`}
             </tbody>
           </table>
         </div>`;
     } else if (state.alertsTab === "groups") {
       bodyHtml = `
+        <div class="toolbar">
+          <div class="toolbar-left"><span class="muted">Organize screens into broadcast and workspace groups</span></div>
+          <div class="toolbar-right"><button type="button" class="btn btn-primary" id="grp-new-btn">+ New Group</button></div>
+        </div>
         <div class="yd-table-wrap">
           <table class="yd-table">
             <thead><tr><th>Broadcast Group</th><th>API ID</th><th>Members</th><th style="text-align:right;">Actions</th></tr></thead>
             <tbody>
-              ${state.groups.map(g => `
+              ${state.groups.length ? state.groups.map(g => `
                 <tr>
                   <td><strong>${esc(g.name)}</strong><div class="muted"><code>${esc(g.key)}</code></div></td>
                   <td><code>${g.id}</code></td>
                   <td><span class="pill pill-gray">${g.screen_ids.length} screen(s)</span></td>
                   <td style="text-align:right;"><button type="button" class="btn btn-sm" data-edit-grp="${esc(g.key)}">Edit Members</button></td>
-                </tr>`).join("")}
+                </tr>`).join("") : `<tr><td colspan="4" class="muted" style="text-align:center;padding:28px;">No groups yet. Click <strong>+ New Group</strong> to create one.</td></tr>`}
             </tbody>
           </table>
         </div>`;
@@ -704,6 +854,8 @@
       ${bodyHtml}
     `;
     el.querySelectorAll("[data-altab]").forEach(b => b.addEventListener("click", () => { state.alertsTab = b.dataset.altab; renderAlerts(); }));
+    const na = el.querySelector("#al-new-btn"); if (na) na.addEventListener("click", openCreateAlertModal);
+    const ng = el.querySelector("#grp-new-btn"); if (ng) ng.addEventListener("click", openCreateGroupModal);
     const wb = el.querySelector("#al-wiz-btn"); if (wb) wb.addEventListener("click", () => openBroadcastWizard(null));
     const ca = el.querySelector("#al-clear-all"); if (ca) ca.addEventListener("click", () => O.stopAllAlerts());
     el.querySelectorAll("[data-al-trans]").forEach(b => b.addEventListener("click", () => {
@@ -711,8 +863,18 @@
     }));
     el.querySelectorAll("[data-trig-wiz]").forEach(b => b.addEventListener("click", () => openBroadcastWizard(Number(b.dataset.trigWiz))));
     el.querySelectorAll("[data-stop-one]").forEach(b => b.addEventListener("click", async () => {
-      await api(`/api/alerts/${b.dataset.stopOne}/stop`, { method: "POST" });
-      toast("Stopped alert broadcast", "ok"); await loadAll();
+      try {
+        await api(`/api/alerts/${b.dataset.stopOne}/stop`, { method: "POST" });
+        toast("Stopped alert broadcast", "ok"); await loadAll();
+      } catch (err) { toast(err.message, "err"); }
+    }));
+    el.querySelectorAll("[data-del-al]").forEach(b => b.addEventListener("click", async () => {
+      const a = state.alerts.find(x => x.id === Number(b.dataset.delAl)); if (!a) return;
+      if (!(await confirmModal({ title: `Delete alert "${a.name}"?`, message: "Removes this alert type permanently.", confirmLabel: "Delete Alert", danger: true }))) return;
+      try {
+        await api(`/api/alerts/${a.id}`, { method: "DELETE" });
+        toast(`Deleted alert "${a.name}"`, "ok"); await loadAll();
+      } catch (err) { toast(err.message, "err"); }
     }));
     el.querySelectorAll("[data-edit-grp]").forEach(b => b.addEventListener("click", () => {
       const g = state.groups.find(x => x.key === b.dataset.editGrp); if (g) openEditGroupModal(g);

@@ -16,11 +16,6 @@
     const activeAlerts = state.alerts.filter(a => a.active);
     const recent = state.activities.slice(0, 12);
 
-    const groupCount = (key) => {
-      const g = state.groups.find(x => x.key === key);
-      return g ? g.screen_ids.length : 0;
-    };
-
     const alertTrayHtml = activeAlerts.length
       ? activeAlerts.slice(0, 2).map(a => {
           const rem = a.end_time ? fmtHMS((Date.parse(a.end_time) - Date.now()) / 1000) : "";
@@ -195,8 +190,12 @@
   function renderAuditLog() {
     const el = document.getElementById("view-activity");
     const q = state.auditSearch.trim().toLowerCase();
-    const fromMs = state.auditFrom ? Date.parse(state.auditFrom) : null;
-    const toMs = state.auditTo ? Date.parse(state.auditTo) + 86399999 : null;
+    const parseLocalDateStart = (ymd) => {
+      const [y, m, d] = ymd.split("-").map(Number);
+      return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+    };
+    const fromMs = state.auditFrom ? parseLocalDateStart(state.auditFrom) : null;
+    const toMs = state.auditTo ? parseLocalDateStart(state.auditTo) + 86399999 : null;
 
     let rows = state.activities.filter(a => {
       const ts = a.created_at ? Date.parse(a.created_at) : 0;
@@ -318,8 +317,10 @@
       el.querySelector("#aud-from").addEventListener("change", (e) => { state.auditFrom = e.target.value; state.auditPage = 1; renderAuditLog(); });
       el.querySelector("#aud-to").addEventListener("change", (e) => { state.auditTo = e.target.value; state.auditPage = 1; renderAuditLog(); });
       el.querySelector("#aud-search").addEventListener("input", (e) => {
+        const pos = e.target.selectionStart;
         state.auditSearch = e.target.value; state.auditPage = 1; renderAuditLog();
-        const inp = el.querySelector("#aud-search"); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+        const inp = el.querySelector("#aud-search"); inp.focus();
+        if (pos !== null) inp.setSelectionRange(pos, pos);
       });
       el.querySelector("#aud-refresh").addEventListener("click", () => loadAll());
       el.querySelectorAll("[data-asort]").forEach(th => th.addEventListener("click", () => {

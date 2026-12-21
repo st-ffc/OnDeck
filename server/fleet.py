@@ -99,68 +99,121 @@ def parse_status_output(output: str) -> Dict[str, Any]:
 
 
 REMOTE_EXEC = r'''
-import base64, json, shlex, subprocess, sys
-import paramiko
+import base64, json, os, shlex, subprocess, sys
 
-action = sys.argv[1]
-ip = sys.argv[2]
-opts = json.loads(sys.argv[3])
+payload = globals().get("FLEET_PAYLOAD")
+if payload is None:
+    payload = json.load(sys.stdin)
+action = payload["action"]
+ip = payload["ip"]
+opts = payload.get("opts") or {}
+known_hosts = (payload.get("known_hosts") or "").strip()
 
 _NOTES_CACHE = None
 
 def load_notes_password(target_ip):
     global _NOTES_CACHE
     if _NOTES_CACHE is None:
-        php = (
-            '$devs = App\\Models\\Device::whereNotNull("notes")'
-            '  ->where("notes", "!=", "")'
-            '  ->get(["hostname", "notes"]);'
-            'echo $devs->toJson();'
-        )
-        out = subprocess.check_output(["php", "/opt/librenms/artisan", "tinker", "--execute", php], text=True, timeout=20)
-        devs = json.loads(out[out.find("["):])
-        pws = {}
-        for d in devs:
-            notes = d.get("notes") or ""
-            lines = [l.strip() for l in notes.replace("\r", "").split("\n") if l.strip()]
-            if len(lines) >= 2:
-                pws[d["hostname"]] = lines[1]
-        _NOTES_CACHE = pws
+        artisan = "/opt/librenms/artisan"
+        if not os.path.exists(artisan):
+            _NOTES_CACHE = {}
+            return None
+        try:
+            php = (
+                '$devs = App\\Models\\Device::whereNotNull("notes")'
+                '  ->where("notes", "!=", "")'
+                '  ->get(["hostname", "notes"]);'
+                'echo $devs->toJson();'
+            )
+            out = subprocess.check_output(["php", artisan, "tinker", "--execute", php], text=True, timeout=20)
+            devs = json.loads(out[out.find("["):])
+            pws = {}
+            for d in devs:
+                notes = d.get("notes") or ""
+                lines = [l.strip() for l in notes.replace("\r", "").split("\n") if l.strip()]
+                if len(lines) >= 2:
+                    pws[d["hostname"]] = lines[1]
+            _NOTES_CACHE = pws
+        except Exception:
+            _NOTES_CACHE = {}
     return _NOTES_CACHE.get(target_ip)
 
-def run_on_pi(target_ip, cmd, timeout=60):
-    # Try passwordless root SSH key first (fast path for 33/38 online Pis)
+def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
+    # Try passwordless root SSH key first
     wrapped_cmd = f"LC_ALL=C bash -c {shlex.quote(cmd)}"
+    ssh_opts = [
+        "ssh", "-o", "BatchMode=yes",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=5",
+    ]
+    if known_hosts:
+        ssh_opts.extend(["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"])
+    else:
+        ssh_opts.extend(["-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null"])
+    ssh_opts.extend(["--", f"root@{target_ip}", wrapped_cmd])
     try:
         r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5", f"root@{target_ip}", wrapped_cmd],
-            capture_output=True, text=True, timeout=timeout
+            ssh_opts,
+            input=stdin_data,
+            capture_output=True, text=True, timeout=timeout,
         )
         if r.returncode == 0:
             return True, "root_key", r.stdout.strip()
         err = (r.stderr or r.stdout).strip()
-        if "Permission denied" not in err and "publickey" not in err:
+        if not (r.returncode == 255 and ("Permission denied" in err or "publickey" in err)):
             return False, "root_key", (r.stdout.strip() + "\n" + err).strip()[-800:]
     except Exception as e:
-        err = str(e)
-        if "Permission denied" not in err:
-            return False, "root_key", err
+        return False, "root_key", str(e)
 
     pw = load_notes_password(target_ip)
     if not pw:
         return False, "no_pw", "Permission denied and no password found in inventory device notes."
 
+    try:
+        import paramiko
+    except ImportError:
+        return False, "no_paramiko", "Permission denied on SSH key and paramiko is not installed on jump host."
+
     c = paramiko.SSHClient()
-    c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if known_hosts and os.path.isfile(known_hosts):
+        c.load_host_keys(known_hosts)
+        c.set_missing_host_key_policy(paramiko.RejectPolicy())
+    else:
+        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         c.connect(target_ip, username="user", password=pw, timeout=6, look_for_keys=False, allow_agent=False)
-        si, so, se = c.exec_command(f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)}", timeout=timeout)
-        si.write(pw + "\n")
-        si.flush()
-        si.channel.shutdown_write()
-        out = so.read().decode("utf-8", errors="replace").strip()
-        serr = se.read().decode("utf-8", errors="replace").strip()
-        rc = so.channel.recv_exit_status()
+        tmp_in = None
+        try:
+            if stdin_data:
+                si_w, so_w, se_w = c.exec_command(
+                    "f=$(mktemp /tmp/ondeck-in-XXXXXX) && chmod 600 \"$f\" && cat > \"$f\" && printf '%s' \"$f\"",
+                    timeout=timeout,
+                )
+                si_w.write(stdin_data)
+                si_w.flush()
+                si_w.channel.shutdown_write()
+                tmp_out = so_w.read().decode("utf-8", errors="replace").strip()
+                rc_w = so_w.channel.recv_exit_status()
+                if rc_w != 0 or not tmp_out.startswith("/tmp/ondeck-in-"):
+                    w_err = se_w.read().decode("utf-8", errors="replace").strip()
+                    return False, "user_sudo", f"Failed to stage remote input: {w_err or tmp_out}"
+                tmp_in = tmp_out
+                remote_exec_cmd = f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)} < {shlex.quote(tmp_in)}"
+            else:
+                remote_exec_cmd = f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)}"
+            si, so, se = c.exec_command(remote_exec_cmd, timeout=timeout)
+            si.write(pw + "\n")
+            si.flush()
+            si.channel.shutdown_write()
+            out = so.read().decode("utf-8", errors="replace").strip()
+            serr = se.read().decode("utf-8", errors="replace").strip()
+            rc = so.channel.recv_exit_status()
+        finally:
+            if tmp_in:
+                try:
+                    c.exec_command(f"rm -f {shlex.quote(tmp_in)}", timeout=10)
+                except Exception:
+                    pass
     finally:
         c.close()
 
@@ -622,19 +675,41 @@ print(json.dumps({"networks": sorted(nets.values(), key=lambda x: x["signal"], r
 if action == "status":
     ok, auth, out = run_on_pi(ip, STATUS_CMD)
 elif action == "install":
-    files_b64 = opts["files_b64"]
-    server_url = shlex.quote(opts["server_url"])
-    screen_id = shlex.quote(opts.get("screen_id") or "")
-    activate_flag = "--activate" if opts.get("activate") else ""
-    sid_flag = f"--screen-id {screen_id}" if opts.get("screen_id") else ""
-    parts = ["rm -rf /tmp/ondeck-install && mkdir -p /tmp/ondeck-install"]
-    for fname, b64 in files_b64.items():
-        safe_fn = shlex.quote(fname)
-        parts.append(f"echo {shlex.quote(b64)} | base64 -d > /tmp/ondeck-install/{safe_fn}")
-    parts.append("chmod +x /tmp/ondeck-install/install.sh /tmp/ondeck-install/ondeck-switch /tmp/ondeck-install/agent.py")
-    parts.append(f"/tmp/ondeck-install/install.sh --server {server_url} {sid_flag} {activate_flag}")
-    parts.append("rm -rf /tmp/ondeck-install")
-    ok, auth, out = run_on_pi(ip, " && ".join(parts))
+    install_payload = {
+        "files_b64": opts["files_b64"],
+        "server_url": opts["server_url"],
+        "screen_id": opts.get("screen_id") or "",
+        "activate": bool(opts.get("activate")),
+    }
+    installer_py = (
+        "import base64, json, os, shutil, subprocess, sys, tempfile\n"
+        "p = json.load(sys.stdin)\n"
+        "tmp = tempfile.mkdtemp(prefix='ondeck-install-')\n"
+        "try:\n"
+        "    for fn, b64 in p['files_b64'].items():\n"
+        "        safe = os.path.basename(fn)\n"
+        "        dest = os.path.join(tmp, safe)\n"
+        "        with open(dest, 'wb') as f:\n"
+        "            f.write(base64.b64decode(b64))\n"
+        "        if safe in ('install.sh', 'ondeck-switch', 'agent.py'):\n"
+        "            os.chmod(dest, 0o755)\n"
+        "    cmd = [os.path.join(tmp, 'install.sh'), '--server', p['server_url']]\n"
+        "    if p.get('screen_id'):\n"
+        "        cmd.extend(['--screen-id', p['screen_id']])\n"
+        "    if p.get('activate'):\n"
+        "        cmd.append('--activate')\n"
+        "    r = subprocess.run(cmd)\n"
+        "    raise SystemExit(r.returncode)\n"
+        "finally:\n"
+        "    shutil.rmtree(tmp, ignore_errors=True)\n"
+    )
+    inst_b64 = base64.b64encode(installer_py.encode("utf-8")).decode("ascii")
+    ok, auth, out = run_on_pi(
+        ip,
+        f"python3 -c 'import base64; exec(base64.b64decode(\"{inst_b64}\").decode())'",
+        timeout=90,
+        stdin_data=json.dumps(install_payload) + "\n",
+    )
 elif action == "switch":
     mode = opts["mode"]
     if mode not in ("ondeck", "yodeck"):
@@ -749,10 +824,9 @@ elif action == "device_action":
             "wifi_5ghz": bool(opts.get("wifi_5ghz", True)),
             "ntp_servers": (opts.get("ntp_servers") or "").strip(),
         }
-        net_b64 = base64.b64encode(json.dumps(net_opts).encode("utf-8")).decode("ascii")
         apply_net_py = (
-            "import base64, json, os, re, subprocess, uuid\n"
-            f"o = json.loads(base64.b64decode('{net_b64}').decode())\n"
+            "import json, os, re, subprocess, sys, uuid\n"
+            "o = json.load(sys.stdin)\n"
             "msgs = []\n"
             "nm_dir = '/etc/NetworkManager/system-connections'\n"
             "if o.get('ethernet_dhcp', True):\n"
@@ -845,6 +919,7 @@ elif action == "device_action":
         )
         an_b64 = base64.b64encode(apply_net_py.encode("utf-8")).decode("ascii")
         cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{an_b64}\").decode())'"
+        ok, auth, out = run_on_pi(ip, cmd, timeout=30, stdin_data=json.dumps(net_opts) + "\n")
     elif cname == "set_display":
         rot = opts.get("rotation") or ""
         res = opts.get("resolution") or ""
@@ -874,7 +949,7 @@ elif action == "device_action":
         )
     else:
         ok, auth, out = False, "none", f"Unknown device command: {cname}"
-    if cname in ("reload_player", "reboot", "shutdown", "display_on", "display_off", "clear_cache", "set_volume", "set_display", "set_network"):
+    if cname in ("reload_player", "reboot", "shutdown", "display_on", "display_off", "clear_cache", "set_volume", "set_display"):
         ok, auth, out = run_on_pi(ip, cmd, timeout=30)
 else:
     ok, auth, out = False, "none", f"Unknown action: {action}"
@@ -973,29 +1048,65 @@ def run_remote_action(
     if lock is not None and not lock.acquire(blocking=False):
         raise FleetBusyError(f"Another player operation is already running on {clean_ip}.")
 
+    if not config.JUMP_HOST:
+        return {
+            "ip": clean_ip,
+            "ok": False,
+            "auth": "unconfigured",
+            "output": "SSH jump host is not configured (set ONDECK_JUMP_HOST).",
+            "mode": "unknown",
+            "installed": None,
+            "services": {},
+            "mgmt": {},
+        }
+
     try:
-        driver_b64 = base64.b64encode(REMOTE_EXEC.encode("utf-8")).decode("ascii")
-        opts_b64 = base64.b64encode(json.dumps(opts).encode("utf-8")).decode("ascii")
+        envelope = {
+            "driver": REMOTE_EXEC,
+            "action": action,
+            "ip": clean_ip,
+            "opts": opts,
+            "known_hosts": config.SSH_KNOWN_HOSTS,
+        }
         remote_cmd = (
-            "python3 -c 'import base64,sys; "
-            f'sys.argv=["fleet", "{action}", "{clean_ip}", base64.b64decode("{opts_b64}").decode()]; '
-            f'exec(base64.b64decode("{driver_b64}").decode())\''
+            "python3 -c 'import json,sys; p=json.load(sys.stdin); "
+            "exec(compile(p[\"driver\"], \"<ondeck-fleet>\", \"exec\"), {\"__name__\":\"__main__\",\"FLEET_PAYLOAD\":p})'"
         )
 
         ssh_cmd = [
             "ssh",
             "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=8",
         ]
+        if config.SSH_KNOWN_HOSTS:
+            ssh_cmd.extend(["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={config.SSH_KNOWN_HOSTS}"])
+        else:
+            ssh_cmd.extend(["-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null"])
+
         if config.SSH_KEY_PATH and os.path.isfile(config.SSH_KEY_PATH):
-            ssh_cmd.extend(["-i", config.SSH_KEY_PATH, "-o", "IdentitiesOnly=yes"])
-        ssh_cmd.extend([config.JUMP_HOST, remote_cmd])
+            key_path = config.SSH_KEY_PATH
+            try:
+                st = os.stat(key_path)
+                if (st.st_mode & 0o077) != 0:
+                    # K8s Secret mounted with group-read (e.g. 0440): stage private 0600 copy for OpenSSH
+                    staged = "/tmp/ondeck-ssh-key"
+                    if not os.path.exists(staged) or os.path.getmtime(key_path) > os.path.getmtime(staged):
+                        data = open(key_path, "rb").read()
+                        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            os.write(fd, data)
+                        finally:
+                            os.close(fd)
+                    key_path = staged
+            except Exception:
+                pass
+            ssh_cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+        ssh_cmd.extend(["--", config.JUMP_HOST, remote_cmd])
 
         proc = subprocess.run(
             ssh_cmd,
+            input=json.dumps(envelope),
             capture_output=True,
             text=True,
             timeout=config.FLEET_SSH_TIMEOUT_SEC,

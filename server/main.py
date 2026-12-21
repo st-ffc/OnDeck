@@ -2,9 +2,13 @@
 
 import asyncio
 import hashlib
+import hmac
+import ipaddress
 import json
 import mimetypes
 import re
+import secrets
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,8 +20,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, fleet, provisioner, scheduler, thumbs, yodeck_compat
+from . import auth, config, db, fleet, provisioner, sanitize, scheduler, thumbs, yodeck_compat
 from .ws_hub import hub
+
+_THUMB_SEM = asyncio.Semaphore(4)
+_SAFE_MEDIA_PREFIXES = ("image/", "video/")
+_HHMM_RE = re.compile(r"^\d{2}:\d{2}$")
+_GROUP_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 @asynccontextmanager
@@ -35,10 +44,15 @@ if config.STATIC_DIR.exists():
 
 
 @app.middleware("http")
-async def static_no_cache_middleware(request: Request, call_next):
+async def security_and_cache_middleware(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/static/"):
+    path = request.url.path
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
+    elif path.startswith("/media/") and not path.endswith("/thumb"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; sandbox")
     return response
 
 
@@ -60,6 +74,14 @@ class LoginBody(BaseModel):
 
 @app.get("/healthz")
 async def healthz():
+    try:
+        conn = db.get_conn()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return JSONResponse({"status": "error", "detail": "database unavailable"}, status_code=503)
     return {"status": "ok"}
 
 
@@ -101,7 +123,12 @@ async def api_auth_login(body: LoginBody, request: Request):
 
 @app.post("/api/auth/logout")
 async def api_auth_logout(request: Request):
-    user = auth.get_optional_user(request)
+    token, used_cookie = auth._extract_token(request)
+    if config.AUTH_ENABLED and used_cookie:
+        auth._check_same_origin_csrf(request, used_cookie=True)
+    user = auth.verify_session_token(token) if (config.AUTH_ENABLED and token) else None
+    if token:
+        auth.revoke_session_token(token)
     if user:
         conn = db.get_conn()
         try:
@@ -116,7 +143,7 @@ async def api_auth_logout(request: Request):
 
 @app.get("/api/auth/me")
 async def api_auth_me(user: dict = Depends(auth.require_auth)):
-    return {"authenticated": True, "user": user}
+    return {"authenticated": True, "auth_enabled": config.AUTH_ENABLED, "user": user}
 
 
 @app.get("/api/health", dependencies=[Depends(auth.require_auth)])
@@ -125,7 +152,10 @@ async def api_health():
     try:
         screens = db.list_all(conn, "screens", db.row_to_screen)
         online_ws = set(hub.connected_screen_ids())
-        online_cnt = sum(1 for s in screens if s["status"] == "online" or s["id"] in online_ws)
+        online_cnt = sum(
+            1 for s in screens
+            if s["id"] in online_ws or db.is_recently_seen(s.get("last_seen"))
+        )
         selfhosted_cnt = sum(1 for s in screens if s["player_mode"] in ("ondeck", "selfhosted"))
         yodeck_cnt = len(screens) - selfhosted_cnt
         counts = {
@@ -209,13 +239,44 @@ async def serve_media_thumb(media_id: str):
 
     tpath = thumbs.thumb_path_for(media_id)
     if not tpath.exists() or tpath.stat().st_size == 0:
-        gen = thumbs.generate_thumbnail(media_id, m["type"], m.get("local_path"))
+        async with _THUMB_SEM:
+            gen = await asyncio.to_thread(thumbs.generate_thumbnail, media_id, m["type"], m.get("local_path"))
         if not gen or not gen.exists():
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         tpath = gen
 
     headers = {"Cache-Control": "private, max-age=86400"}
     return FileResponse(str(tpath), media_type="image/jpeg", headers=headers)
+
+
+def _safe_media_content_type(file_path: Path) -> str:
+    ctype = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+    if ctype.startswith(_SAFE_MEDIA_PREFIXES):
+        return ctype
+    return "application/octet-stream"
+
+
+def _parse_range_header(range_header: str, file_size: int) -> Optional[tuple[int, int]]:
+    """Parse RFC 9110 single byte-range header. Returns (start, end) or None if unsatisfiable."""
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not m:
+        return None
+    start_s, end_s = m.groups()
+    if not start_s and not end_s:
+        return None
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0 or file_size == 0:
+                return None
+            return max(0, file_size - suffix), file_size - 1
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+    except ValueError:
+        return None
+    if start >= file_size or start > end:
+        return None
+    return start, min(end, file_size - 1)
 
 
 @app.api_route("/media/{media_id}", methods=["GET", "HEAD"])
@@ -241,40 +302,42 @@ async def serve_media(media_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Media file missing on disk")
 
     file_size = file_path.stat().st_size
-    content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+    content_type = _safe_media_content_type(file_path)
     range_header = request.headers.get("range")
+    base_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    }
 
     if range_header:
-        match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
-        if match:
-            start_s, end_s = match.groups()
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else file_size - 1
-            if start >= file_size or start > end:
-                return Response(
-                    status_code=416,
-                    headers={"Content-Range": f"bytes */{file_size}"},
-                )
-            end = min(end, file_size - 1)
-            headers = {
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(end - start + 1),
-                "Cache-Control": "public, max-age=86400",
-            }
-            if request.method == "HEAD":
-                return Response(status_code=206, media_type=content_type, headers=headers)
-            return StreamingResponse(
-                _iter_file_range(file_path, start, end),
-                status_code=206,
-                media_type=content_type,
-                headers=headers,
+        parsed = _parse_range_header(range_header, file_size)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{file_size}", **base_headers},
             )
+        start, end = parsed
+        headers = {
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(end - start + 1),
+            "Cache-Control": "public, max-age=86400",
+            **base_headers,
+        }
+        if request.method == "HEAD":
+            return Response(status_code=206, media_type=content_type, headers=headers)
+        return StreamingResponse(
+            _iter_file_range(file_path, start, end),
+            status_code=206,
+            media_type=content_type,
+            headers=headers,
+        )
 
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(file_size),
         "Cache-Control": "public, max-age=86400",
+        **base_headers,
     }
     if request.method == "HEAD":
         return Response(status_code=200, media_type=content_type, headers=headers)
@@ -366,6 +429,19 @@ async def api_player_agent_file(filename: str):
     )
 
 
+def _verify_player_token_raw(conn: sqlite3.Connection, screen_id: str, provided_token: Optional[str]) -> bool:
+    if not config.REQUIRE_PLAYER_TOKEN:
+        return True
+    row = conn.execute("SELECT device_token_hash FROM screens WHERE id = ?", (screen_id,)).fetchone()
+    expected = (row["device_token_hash"] if row else None) or ""
+    if not expected:
+        return False
+    if not provided_token:
+        return False
+    got_hash = hashlib.sha256(provided_token.strip().encode("utf-8")).hexdigest()
+    return hmac.compare_digest(got_hash, expected)
+
+
 class HeartbeatBody(BaseModel):
     ip: Optional[str] = None
     uptime: Optional[int] = None
@@ -375,11 +451,18 @@ class HeartbeatBody(BaseModel):
 
 
 @app.get("/api/player/{screen_id}/manifest")
-async def api_player_manifest(screen_id: str, at: Optional[str] = None):
+async def api_player_manifest(screen_id: str, request: Request, at: Optional[str] = None):
+    if at and config.AUTH_ENABLED:
+        auth.require_auth(request)
     now_dt = scheduler.parse_dt(at) if at else None
     conn = db.get_conn()
     try:
-        manifest = scheduler.resolve_screen_state(conn, screen_id, now=now_dt)
+        sc = db.find_screen(conn, screen_id)
+        if not sc:
+            raise HTTPException(status_code=404, detail=f"Screen {screen_id} not found")
+        if not at and not _verify_player_token_raw(conn, sc["id"], request.headers.get("x-ondeck-device-token")):
+            raise HTTPException(status_code=401, detail="Invalid or missing player device token")
+        manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt)
     finally:
         conn.close()
     if not manifest:
@@ -389,13 +472,23 @@ async def api_player_manifest(screen_id: str, at: Optional[str] = None):
 
 
 @app.post("/api/player/{screen_id}/heartbeat")
-async def api_player_heartbeat(screen_id: str, body: HeartbeatBody):
+async def api_player_heartbeat(screen_id: str, body: HeartbeatBody, request: Request):
+    reported_ip: Optional[str] = None
+    if body.ip is not None and body.ip.strip():
+        try:
+            reported_ip = str(ipaddress.ip_address(body.ip.strip()))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid IP address in heartbeat")
+
     conn = db.get_conn()
     meta = _get_player_release_meta()
     try:
         sc = db.find_screen(conn, screen_id)
         if not sc:
             raise HTTPException(status_code=404, detail=f"Screen {screen_id} not found")
+        if not _verify_player_token_raw(conn, sc["id"], request.headers.get("x-ondeck-device-token")):
+            raise HTTPException(status_code=401, detail="Invalid or missing player device token")
+        db.begin_immediate(conn)
         now_iso = datetime.now(timezone.utc).isoformat()
         prev_ver = (sc.get("agent_version") or "").strip()
         new_ver = (body.agent_version or "").strip()
@@ -412,13 +505,14 @@ async def api_player_heartbeat(screen_id: str, body: HeartbeatBody):
             """UPDATE screens
                SET status = 'online',
                    last_seen = ?,
-                   ip = COALESCE(?, ip),
+                   reported_ip = COALESCE(?, reported_ip),
+                   ip = CASE WHEN ip IS NULL OR ip = '' THEN COALESCE(?, ip) ELSE ip END,
                    uptime = COALESCE(?, uptime),
                    current_playing = COALESCE(?, current_playing),
                    player_mode = COALESCE(?, player_mode),
                    agent_version = COALESCE(?, agent_version)
                WHERE id = ?""",
-            (now_iso, body.ip, body.uptime, body.current_playing, body.player_mode, body.agent_version, sc["id"]),
+            (now_iso, reported_ip, reported_ip, body.uptime, body.current_playing, body.player_mode, body.agent_version, sc["id"]),
         )
         conn.commit()
     finally:
@@ -433,11 +527,43 @@ async def api_player_heartbeat(screen_id: str, body: HeartbeatBody):
     }
 
 
+def _update_ws_heartbeat(canonical_id: str, current_playing: Optional[str], player_mode: Optional[str]) -> None:
+    conn = db.get_conn()
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """UPDATE screens SET status='online', last_seen=?,
+               current_playing=COALESCE(?, current_playing),
+               player_mode=COALESCE(?, player_mode)
+               WHERE id=?""",
+            (now_iso, current_playing, player_mode, canonical_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @app.websocket("/ws/player/{screen_id}")
 async def ws_player(websocket: WebSocket, screen_id: str):
-    await hub.connect(screen_id, websocket)
+    conn = db.get_conn()
     try:
-        await websocket.send_text(json.dumps({"type": "connected", "screen_id": screen_id}))
+        sc = db.find_screen(conn, screen_id)
+        if not sc:
+            await websocket.close(code=1008, reason="Unknown screen")
+            return
+        canonical_id = sc["id"]
+        tok = websocket.headers.get("x-ondeck-device-token") or websocket.query_params.get("token")
+        if not _verify_player_token_raw(conn, canonical_id, tok):
+            await websocket.close(code=1008, reason="Unauthorized player")
+            return
+    finally:
+        conn.close()
+
+    accepted = await hub.connect(canonical_id, websocket)
+    if not accepted:
+        return
+    try:
+        await websocket.send_text(json.dumps({"type": "connected", "screen_id": canonical_id}))
         while True:
             msg = await websocket.receive_text()
             try:
@@ -445,27 +571,18 @@ async def ws_player(websocket: WebSocket, screen_id: str):
                 if data.get("type") == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
                 elif data.get("type") == "heartbeat":
-                    conn = db.get_conn()
-                    try:
-                        sc = db.find_screen(conn, screen_id)
-                        if sc:
-                            now_iso = datetime.now(timezone.utc).isoformat()
-                            conn.execute(
-                                """UPDATE screens SET status='online', last_seen=?,
-                                   current_playing=COALESCE(?, current_playing),
-                                   player_mode=COALESCE(?, player_mode)
-                                   WHERE id=?""",
-                                (now_iso, data.get("current_playing"), data.get("player_mode"), sc["id"]),
-                            )
-                            conn.commit()
-                    finally:
-                        conn.close()
+                    await asyncio.to_thread(
+                        _update_ws_heartbeat,
+                        canonical_id,
+                        data.get("current_playing"),
+                        data.get("player_mode"),
+                    )
             except Exception:
                 pass
     except WebSocketDisconnect:
         pass
     finally:
-        await hub.disconnect(screen_id, websocket)
+        await hub.disconnect(canonical_id, websocket)
 
 
 # ---------------------------------------------------------------------------
@@ -477,19 +594,36 @@ async def api_list_screens():
     conn = db.get_conn()
     try:
         screens = db.list_all(conn, "screens", db.row_to_screen)
-        shows = {s["id"]: s["name"] for s in db.list_all(conn, "shows", db.row_to_show)}
-        rule_counts: Dict[str, int] = {}
-        for row in conn.execute("SELECT screen_id, COUNT(*) AS cnt FROM schedule_rules GROUP BY screen_id").fetchall():
-            rule_counts[row["screen_id"]] = row["cnt"]
+        shows_list = db.list_all(conn, "shows", db.row_to_show)
+        shows_by_id = {s["id"]: s for s in shows_list}
+        playlists_by_id = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+        media_by_id = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+        rules_by_screen: Dict[str, List[Dict[str, Any]]] = {}
+        for row in conn.execute("SELECT * FROM schedule_rules ORDER BY priority DESC, id").fetchall():
+            r = db.row_to_schedule(row)
+            rules_by_screen.setdefault(r["screen_id"], []).append(r)
+        group_members: Dict[int, List[str]] = {}
+        for grow in conn.execute("SELECT id, screen_ids_json FROM screen_groups").fetchall():
+            if grow["id"] is not None:
+                group_members[int(grow["id"])] = json.loads(grow["screen_ids_json"] or "[]")
         now_dt = datetime.now(scheduler.TZ)
+        active_alerts = scheduler.get_active_alerts(conn, now_dt)
+        preloaded = {
+            "screens_by_id": {s["id"]: s for s in screens},
+            "shows": shows_by_id,
+            "playlists": playlists_by_id,
+            "media": media_by_id,
+            "rules_by_screen": rules_by_screen,
+            "alerts": active_alerts,
+            "group_members": group_members,
+        }
         for sc in screens:
             sc["ws_connected"] = hub.is_connected(sc["id"])
-            if sc["ws_connected"]:
-                sc["status"] = "online"
-            sc["default_show_name"] = shows.get(sc["default_show_id"])
-            sc["schedule_rule_count"] = rule_counts.get(sc["id"], 0)
-            # Resolve live playback state for monitor wall thumbnail
-            manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt)
+            sc["status"] = "online" if (sc["ws_connected"] or db.is_recently_seen(sc.get("last_seen"))) else "offline"
+            sh_def = shows_by_id.get(sc["default_show_id"])
+            sc["default_show_name"] = sh_def["name"] if sh_def else None
+            sc["schedule_rule_count"] = len(rules_by_screen.get(sc["id"], []))
+            manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt, preloaded=preloaded)
             if manifest:
                 sc["active_mode"] = manifest["mode"]
                 if manifest["mode"] == "alert" and manifest.get("alert"):
@@ -543,17 +677,42 @@ class ScreenCreateBody(BaseModel):
 @app.post("/api/screens")
 async def api_create_screen(body: ScreenCreateBody, user: dict = Depends(auth.require_mis)):
     sid = (body.id or f"screen_{uuid.uuid4().hex[:8]}").strip()
+    if body.id is not None:
+        try:
+            sid = provisioner._validate_screen_id(sid)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    clean_ip = (body.ip or "").strip() or None
+    if clean_ip:
+        try:
+            clean_ip = str(ipaddress.ip_address(clean_ip))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid IP address")
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         conn.execute(
             """INSERT INTO screens (id, name, ip, groups_json, resolution, orientation, default_show_id, online_at_export, player_mode, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'ondeck', 'offline')""",
-            (sid, body.name, body.ip, json.dumps(body.groups), body.resolution, body.orientation, body.default_show_id or None),
+            (sid, body.name.strip(), clean_ip, json.dumps(body.groups), body.resolution, body.orientation, body.default_show_id or None),
         )
+        if body.groups:
+            new_set = set(body.groups)
+            for grow in conn.execute("SELECT key, screen_ids_json FROM screen_groups").fetchall():
+                if grow["key"] in new_set:
+                    members = set(json.loads(grow["screen_ids_json"] or "[]"))
+                    members.add(sid)
+                    conn.execute(
+                        "UPDATE screen_groups SET screen_ids_json = ? WHERE key = ?",
+                        (json.dumps(sorted(members)), grow["key"]),
+                    )
         db.bump_pending_changes(conn)
-        db.log_activity(conn, "created", "Screen", body.name, body.ip or "", actor=auth.format_actor(user))
+        db.log_activity(conn, "created", "Screen", body.name.strip(), clean_ip or "", actor=auth.format_actor(user))
         conn.commit()
         return db.find_screen(conn, sid)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail=f"Screen ID '{sid}' already exists")
     finally:
         conn.close()
 
@@ -586,6 +745,7 @@ async def api_update_screen(screen_id: str, body: ScreenUpdateBody, user: dict =
         )
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         sc = db.find_screen(conn, screen_id)
         if not sc:
             raise HTTPException(status_code=404, detail="Screen not found")
@@ -602,6 +762,11 @@ async def api_update_screen(screen_id: str, body: ScreenUpdateBody, user: dict =
             ("player_mode", body.player_mode),
         ]:
             if val is not None:
+                if col == "ip" and str(val).strip():
+                    try:
+                        val = str(ipaddress.ip_address(str(val).strip()))
+                    except ValueError:
+                        raise HTTPException(status_code=422, detail="Invalid IP address")
                 fields.append(f"{col} = ?")
                 vals.append(val)
         if body.volume is not None:
@@ -620,9 +785,9 @@ async def api_update_screen(screen_id: str, body: ScreenUpdateBody, user: dict =
             safe_net = {k: v for k, v in body.network_config.items() if "psk" not in k.lower() and "pass" not in k.lower() and "key" not in k.lower()}
             fields.append("network_config_json = ?")
             vals.append(json.dumps(safe_net))
-        if "default_show_id" in fields_set and body.default_show_id is not None:
+        if "default_show_id" in fields_set:
             fields.append("default_show_id = ?")
-            vals.append(body.default_show_id or None)
+            vals.append((body.default_show_id or "").strip() or None)
         if body.groups is not None:
             fields.append("groups_json = ?")
             vals.append(json.dumps(body.groups))
@@ -646,6 +811,9 @@ async def api_update_screen(screen_id: str, body: ScreenUpdateBody, user: dict =
             db.log_activity(conn, "updated", "Screen", body.name or sc["name"], actor=auth.format_actor(user))
             conn.commit()
         updated = db.find_screen(conn, sc["id"])
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Screen update violated a uniqueness constraint")
     finally:
         conn.close()
     await hub.push_refresh(reason="screen_updated", target_screen_ids={sc["id"]})
@@ -1057,24 +1225,101 @@ async def api_provision_bundle(body: ProvisionBundleBody, user: dict = Depends(a
                 detail="Wi-Fi PSK is required when Wi-Fi mode is selected (no default PSK configured on server).",
             )
 
+    # Pre-validate all inputs before touching SQLite
+    raw_sid = (body.screen_id or "").strip()
+    if raw_sid:
+        try:
+            raw_sid = provisioner._validate_screen_id(raw_sid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    raw_static_ip = (body.static_ip or "").strip()
+    db_ip: Optional[str] = None
+    if raw_static_ip:
+        try:
+            provisioner._validate_ip_or_cidr(raw_static_ip, "static_ip", allow_cidr=True)
+            db_ip = raw_static_ip.split("/", 1)[0]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if (body.gateway or "").strip():
+        try:
+            provisioner._validate_ip_or_cidr(body.gateway.strip(), "gateway", allow_cidr=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if (body.dns or "").strip():
+        try:
+            provisioner._validate_dns_list(body.dns.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     conn = db.get_conn()
     try:
-        if body.create_screen or not (body.screen_id or "").strip():
+        creating = body.create_screen or not raw_sid
+        if creating:
             screen_name = (body.name or "").strip()
             if not screen_name:
                 raise HTTPException(status_code=400, detail="Screen name is required to create a new player.")
-            sid = (body.screen_id or f"screen_{uuid.uuid4().hex[:8]}").strip()
+            sid = raw_sid or f"screen_{uuid.uuid4().hex[:8]}"
+            hostname_val = (body.hostname or "").strip() or provisioner.slugify_hostname(screen_name)
+        else:
+            existing_sc = db.find_screen(conn, raw_sid)
+            if not existing_sc:
+                raise HTTPException(status_code=404, detail="Screen not found")
+            sid = existing_sc["id"]
+            screen_name = existing_sc["name"]
+            hostname_val = (body.hostname or "").strip() or provisioner.slugify_hostname(screen_name)
+
+        try:
+            hostname_val = provisioner.validate_hostname(hostname_val)
+            admin_user_val = provisioner.validate_admin_user(body.admin_user)
+            sanitize.validate_http_url(config.PUBLIC_URL, allow_empty=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        device_token = secrets.token_urlsafe(32)
+        device_token_hash = hashlib.sha256(device_token.encode("utf-8")).hexdigest()
+
+        bundle_cfg = {
+            "screen_id": sid,
+            "name": screen_name,
+            "hostname": hostname_val,
+            "orientation": body.orientation if creating else (existing_sc.get("orientation") or body.orientation),
+            "rotation": body.rotation,
+            "resolution": body.resolution if creating else (existing_sc.get("resolution") or body.resolution),
+            "network_mode": body.network_mode,
+            "wifi_ssid": (body.wifi_ssid or config.DEFAULT_WIFI_SSID).strip(),
+            "wifi_psk": resolved_psk,
+            "static_ip": raw_static_ip,
+            "gateway": (body.gateway or "").strip(),
+            "dns": (body.dns or "").strip(),
+            "admin_user": admin_user_val,
+            "admin_password": body.admin_password or "",
+            "snmp_location": (body.snmp_location or screen_name).strip(),
+            "snmp_name": (body.snmp_name or hostname_val).strip(),
+            "server_url": config.PUBLIC_URL,
+            "timezone": config.TIMEZONE,
+            "device_token": device_token,
+        }
+
+        try:
+            zip_bytes = await asyncio.to_thread(provisioner.build_windows_bundle_zip, bundle_cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        db.begin_immediate(conn)
+        if creating:
             conn.execute(
-                """INSERT INTO screens (id, name, ip, groups_json, resolution, orientation, default_show_id, online_at_export, player_mode, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'ondeck', 'offline')""",
+                """INSERT INTO screens (id, name, ip, groups_json, resolution, orientation, default_show_id, online_at_export, player_mode, status, device_token_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'ondeck', 'offline', ?)""",
                 (
                     sid,
                     screen_name,
-                    (body.static_ip or "").strip() or None,
+                    db_ip,
                     json.dumps(body.groups),
                     (body.resolution or "1920x1080").strip(),
                     body.orientation,
                     body.default_show_id or None,
+                    device_token_hash,
                 ),
             )
             if body.groups:
@@ -1089,43 +1334,9 @@ async def api_provision_bundle(body: ProvisionBundleBody, user: dict = Depends(a
                         )
             db.bump_pending_changes(conn)
             db.log_activity(conn, "created", "Screen", screen_name, "via Pi Provisioner", actor=auth.format_actor(user))
-            conn.commit()
-            sc = db.find_screen(conn, sid)
         else:
-            sc = db.find_screen(conn, body.screen_id.strip())
-            if not sc:
-                raise HTTPException(status_code=404, detail="Screen not found")
-            screen_name = sc["name"]
+            conn.execute("UPDATE screens SET device_token_hash = ? WHERE id = ?", (device_token_hash, sid))
 
-        hostname_val = (body.hostname or "").strip() or provisioner.slugify_hostname(screen_name)
-        try:
-            hostname_val = provisioner.validate_hostname(hostname_val)
-            admin_user_val = provisioner.validate_admin_user(body.admin_user)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        bundle_cfg = {
-            "screen_id": sc["id"],
-            "name": screen_name,
-            "hostname": hostname_val,
-            "orientation": body.orientation if body.create_screen else (sc.get("orientation") or body.orientation),
-            "rotation": body.rotation,
-            "resolution": body.resolution if body.create_screen else (sc.get("resolution") or body.resolution),
-            "network_mode": body.network_mode,
-            "wifi_ssid": (body.wifi_ssid or config.DEFAULT_WIFI_SSID).strip(),
-            "wifi_psk": resolved_psk,
-            "static_ip": (body.static_ip or "").strip(),
-            "gateway": (body.gateway or "").strip(),
-            "dns": (body.dns or "").strip(),
-            "admin_user": admin_user_val,
-            "admin_password": body.admin_password or "",
-            "snmp_location": (body.snmp_location or screen_name).strip(),
-            "snmp_name": (body.snmp_name or hostname_val).strip(),
-            "server_url": config.PUBLIC_URL,
-            "timezone": config.TIMEZONE,
-        }
-
-        zip_bytes = await asyncio.to_thread(provisioner.build_windows_bundle_zip, bundle_cfg)
         db.log_activity(
             conn,
             "generated Pi provisioning bundle",
@@ -1135,6 +1346,9 @@ async def api_provision_bundle(body: ProvisionBundleBody, user: dict = Depends(a
             actor=auth.format_actor(user),
         )
         conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail=f"Screen ID '{raw_sid}' already exists")
     finally:
         conn.close()
 
@@ -1158,6 +1372,53 @@ async def api_list_groups():
         conn.close()
 
 
+class GroupCreateBody(BaseModel):
+    key: Optional[str] = None
+    id: Optional[int] = None
+    name: str
+    description: str = ""
+    screen_ids: List[str] = []
+
+
+@app.post("/api/groups")
+async def api_create_group(body: GroupCreateBody, user: dict = Depends(auth.require_mis)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Group name is required")
+    gkey = (body.key or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")).strip()
+    if not _GROUP_KEY_RE.match(gkey):
+        raise HTTPException(status_code=422, detail="Group key must match [a-z0-9][a-z0-9_-]*")
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        if body.id is not None:
+            gid = int(body.id)
+        else:
+            row_max = conn.execute("SELECT COALESCE(MAX(id), 2000) + 1 AS next_id FROM screen_groups").fetchone()
+            gid = int(row_max["next_id"])
+        conn.execute(
+            """INSERT INTO screen_groups (key, id, name, description, screen_ids_json)
+               VALUES (?, ?, ?, ?, ?)""",
+            (gkey, gid, name, body.description.strip(), json.dumps(body.screen_ids)),
+        )
+        if body.screen_ids:
+            member_set = set(body.screen_ids)
+            for sc in db.list_all(conn, "screens", db.row_to_screen):
+                if sc["id"] in member_set:
+                    gs = set(sc.get("groups") or [])
+                    gs.add(gkey)
+                    conn.execute("UPDATE screens SET groups_json = ? WHERE id = ?", (json.dumps(sorted(gs)), sc["id"]))
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "created", "Group", name, f"{len(body.screen_ids)} screens", actor=auth.format_actor(user))
+        conn.commit()
+        return db.row_to_group(conn.execute("SELECT * FROM screen_groups WHERE key = ?", (gkey,)).fetchone())
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail=f"Group '{gkey}' already exists")
+    finally:
+        conn.close()
+
+
 class GroupUpdateBody(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
@@ -1168,6 +1429,7 @@ class GroupUpdateBody(BaseModel):
 async def api_update_group(group_key: str, body: GroupUpdateBody, user: dict = Depends(auth.require_mis)):
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         row = conn.execute("SELECT * FROM screen_groups WHERE key = ?", (group_key,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Group not found")
@@ -1192,6 +1454,29 @@ async def api_update_group(group_key: str, body: GroupUpdateBody, user: dict = D
         db.log_activity(conn, "updated", "Group", new_name, f"{len(new_sids)} screens", actor=auth.format_actor(user))
         conn.commit()
         return db.row_to_group(conn.execute("SELECT * FROM screen_groups WHERE key = ?", (group_key,)).fetchone())
+    finally:
+        conn.close()
+
+
+@app.delete("/api/groups/{group_key}")
+async def api_delete_group(group_key: str, user: dict = Depends(auth.require_mis)):
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        row = conn.execute("SELECT * FROM screen_groups WHERE key = ?", (group_key,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Group not found")
+        gname = row["name"]
+        conn.execute("DELETE FROM screen_groups WHERE key = ?", (group_key,))
+        for sc in db.list_all(conn, "screens", db.row_to_screen):
+            gs = sc.get("groups") or []
+            if group_key in gs:
+                new_gs = [x for x in gs if x != group_key]
+                conn.execute("UPDATE screens SET groups_json = ? WHERE id = ?", (json.dumps(new_gs), sc["id"]))
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "deleted", "Group", gname, actor=auth.format_actor(user))
+        conn.commit()
+        return {"deleted": group_key}
     finally:
         conn.close()
 
@@ -1247,7 +1532,9 @@ def _normalize_playlist_items(conn, raw_items: List[Dict[str, Any]]) -> List[Dic
     is_multi = len(raw_items) > 1
     out = []
     for idx, it in enumerate(raw_items):
-        mid = it["media_id"]
+        if not isinstance(it, dict) or not str(it.get("media_id") or "").strip():
+            raise HTTPException(status_code=422, detail=f"Playlist item at index {idx} is missing media_id")
+        mid = str(it["media_id"]).strip()
         mtype = (media_types.get(mid) or it.get("type") or "image").lower()
         try:
             dur = int(it.get("duration", -1))
@@ -1386,6 +1673,13 @@ async def api_list_shows():
         conn.close()
 
 
+def _sanitize_regions(raw_regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    try:
+        return [sanitize.sanitize_region(r) for r in raw_regions]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid layout region: {exc}")
+
+
 class ShowCreateBody(BaseModel):
     id: Optional[str] = None
     name: str
@@ -1399,16 +1693,21 @@ class ShowCreateBody(BaseModel):
 async def api_create_show(body: ShowCreateBody, user: dict = Depends(auth.require_content_editor)):
     shid = (body.id or f"show_local_{uuid.uuid4().hex[:8]}").strip()
     bg = (body.background_color or "#000000").strip() or "#000000"
+    clean_regions = _sanitize_regions(body.regions)
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         conn.execute(
             "INSERT INTO shows (id, name, canvas_width, canvas_height, background_color, regions_json) VALUES (?, ?, ?, ?, ?, ?)",
-            (shid, body.name, body.canvas_width, body.canvas_height, bg, json.dumps(body.regions)),
+            (shid, body.name, body.canvas_width, body.canvas_height, bg, json.dumps(clean_regions)),
         )
         db.bump_pending_changes(conn)
         db.log_activity(conn, "created", "Layout", body.name, actor=auth.format_actor(user))
         conn.commit()
         return db.row_to_show(conn.execute("SELECT * FROM shows WHERE id = ?", (shid,)).fetchone())
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail=f"Show ID '{shid}' already exists")
     finally:
         conn.close()
 
@@ -1423,8 +1722,10 @@ class ShowUpdateBody(BaseModel):
 
 @app.put("/api/shows/{show_id}")
 async def api_update_show(show_id: str, body: ShowUpdateBody, user: dict = Depends(auth.require_content_editor)):
+    clean_regions = _sanitize_regions(body.regions) if body.regions is not None else None
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         row = conn.execute("SELECT * FROM shows WHERE id = ?", (show_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Show/layout not found")
@@ -1433,7 +1734,7 @@ async def api_update_show(show_id: str, body: ShowUpdateBody, user: dict = Depen
         new_cw = body.canvas_width if body.canvas_width is not None else sh["canvas_width"]
         new_ch = body.canvas_height if body.canvas_height is not None else sh["canvas_height"]
         new_bg = (body.background_color.strip() or "#000000") if body.background_color is not None else (sh.get("background_color") or "#000000")
-        new_regs = body.regions if body.regions is not None else sh["regions"]
+        new_regs = clean_regions if clean_regions is not None else sh["regions"]
         conn.execute(
             "UPDATE shows SET name = ?, canvas_width = ?, canvas_height = ?, background_color = ?, regions_json = ? WHERE id = ?",
             (new_name, new_cw, new_ch, new_bg, json.dumps(new_regs), show_id),
@@ -1505,10 +1806,30 @@ class ScheduleCreateBody(BaseModel):
     enabled: bool = True
 
 
+def _validate_schedule_body(body: ScheduleCreateBody) -> None:
+    if body.rule_type not in ("weekly", "once"):
+        raise HTTPException(status_code=422, detail="rule_type must be 'weekly' or 'once'")
+    if body.rule_type == "weekly":
+        if body.days_of_week is not None:
+            if any((not isinstance(d, int) or d < 0 or d > 6) for d in body.days_of_week):
+                raise HTTPException(status_code=422, detail="days_of_week values must be integers 0-6")
+        if body.start_time and scheduler._parse_hhmm(body.start_time) is None:
+            raise HTTPException(status_code=422, detail=f"Invalid start_time: {body.start_time!r}")
+        if body.end_time and scheduler._parse_hhmm(body.end_time) is None:
+            raise HTTPException(status_code=422, detail=f"Invalid end_time: {body.end_time!r}")
+    else:
+        if body.start_at and scheduler.parse_dt(body.start_at) is None:
+            raise HTTPException(status_code=422, detail=f"Invalid start_at: {body.start_at!r}")
+        if body.end_at and scheduler.parse_dt(body.end_at) is None:
+            raise HTTPException(status_code=422, detail=f"Invalid end_at: {body.end_at!r}")
+
+
 @app.post("/api/schedules")
 async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(auth.require_content_editor)):
+    _validate_schedule_body(body)
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         cur = conn.execute(
             """INSERT INTO schedule_rules
                (screen_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
@@ -1533,11 +1854,14 @@ async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(aut
 
 @app.put("/api/schedules/{rule_id}")
 async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict = Depends(auth.require_content_editor)):
+    _validate_schedule_body(body)
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         existing = conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Schedule rule not found")
+        old_screen_id = existing["screen_id"]
         conn.execute(
             """UPDATE schedule_rules
                SET screen_id=?, name=?, rule_type=?, days_of_week_json=?,
@@ -1558,7 +1882,7 @@ async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict
         updated = db.row_to_schedule(conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone())
     finally:
         conn.close()
-    await hub.push_refresh(reason="schedule_updated", target_screen_ids={body.screen_id})
+    await hub.push_refresh(reason="schedule_updated", target_screen_ids={old_screen_id, body.screen_id})
     return updated
 
 
@@ -1608,22 +1932,25 @@ class UrlMediaCreateBody(BaseModel):
 
 @app.post("/api/media/url")
 async def api_create_url_media(body: UrlMediaCreateBody, user: dict = Depends(auth.require_content_editor)):
-    if not body.url.strip().startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+    try:
+        clean_url = sanitize.validate_http_url(body.url, allow_empty=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     mid = f"url_local_{uuid.uuid4().hex[:8]}"
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         conn.execute(
             """INSERT INTO media (id, type, name, url, valid_after, valid_before, valid_slots_json)
                VALUES (?, 'url', ?, ?, ?, ?, ?)""",
             (
-                mid, body.name.strip(), body.url.strip(),
+                mid, body.name.strip(), clean_url,
                 body.valid_after or None, body.valid_before or None,
                 json.dumps(body.valid_slots) if body.valid_slots else None,
             ),
         )
         db.bump_pending_changes(conn)
-        db.log_activity(conn, "added Web Page", "Media", body.name.strip(), body.url.strip(), actor=auth.format_actor(user))
+        db.log_activity(conn, "added Web Page", "Media", body.name.strip(), clean_url, actor=auth.format_actor(user))
         conn.commit()
         m = db.row_to_media(conn.execute("SELECT * FROM media WHERE id = ?", (mid,)).fetchone())
         m["thumb_url"] = None
@@ -1644,13 +1971,20 @@ class MediaUpdateBody(BaseModel):
 async def api_update_media(media_id: str, body: MediaUpdateBody, user: dict = Depends(auth.require_content_editor)):
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Media not found")
         cur = db.row_to_media(row)
         fields_set = body.model_fields_set if hasattr(body, "model_fields_set") else body.__fields_set__
         new_name = body.name.strip() if (body.name is not None and body.name.strip()) else cur["name"]
-        new_url = body.url.strip() if ("url" in fields_set and body.url is not None) else cur["url"]
+        if "url" in fields_set and body.url is not None:
+            try:
+                new_url = sanitize.validate_http_url(body.url, allow_empty=(cur["type"] != "url")) or None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        else:
+            new_url = cur["url"]
         new_va = (body.valid_after or None) if "valid_after" in fields_set else cur["valid_after"]
         new_vb = (body.valid_before or None) if "valid_before" in fields_set else cur["valid_before"]
         new_slots = body.valid_slots if "valid_slots" in fields_set else cur["valid_slots"]
@@ -1720,6 +2054,27 @@ async def api_delete_media(media_id: str, force: bool = Query(default=False), us
     return {"deleted": media_id}
 
 
+def _sniff_media_magic(head: bytes, is_video: bool) -> bool:
+    if is_video:
+        if len(head) >= 8 and head[4:8] == b"ftyp":
+            return True
+        if head.startswith(b"\x1a\x45\xdf\xa3"):  # WebM / MKV EBML
+            return True
+        if len(head) >= 12 and head[4:8] in (b"moov", b"mdat", b"wide", b"free", b"skip"):
+            return True
+        return False
+    # Images: JPEG, PNG, GIF, WebP
+    if head.startswith(b"\xff\xd8\xff"):
+        return True
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return True
+    return False
+
+
 @app.post("/api/media/upload")
 async def api_upload_media(
     file: UploadFile = File(...),
@@ -1744,42 +2099,66 @@ async def api_upload_media(
 
     h = hashlib.sha256()
     total = 0
-    with open(dest, "wb") as out_f:
-        while True:
-            chunk = await file.read(256 * 1024)
-            if not chunk:
-                break
-            out_f.write(chunk)
-            h.update(chunk)
-            total += len(chunk)
-
-    if total == 0:
-        dest.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-    meta = thumbs.probe_media_metadata(dest)
-    thumbs.generate_thumbnail(mid, mtype, local_rel)
-    display_name = name.strip() if (name and name.strip()) else Path(orig_name).stem
-
-    conn = db.get_conn()
+    first_head = b""
+    committed = False
     try:
-        conn.execute(
-            """INSERT INTO media (id, type, name, file_id, local_path, width, height, duration, valid_after, valid_before, sha256, bytes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                mid, mtype, display_name, mid, local_rel,
-                meta.get("width"), meta.get("height"), meta.get("duration"),
-                valid_after or None, valid_before or None, h.hexdigest(), total,
-            ),
-        )
-        db.bump_pending_changes(conn)
-        db.log_activity(conn, f"uploaded {mtype}", "Media", display_name, f"{total / (1024*1024):.1f} MB", actor=auth.format_actor(user))
-        conn.commit()
-        created = db.row_to_media(conn.execute("SELECT * FROM media WHERE id = ?", (mid,)).fetchone())
-        created["thumb_url"] = f"/media/{mid}/thumb"
+        with open(dest, "wb") as out_f:
+            while True:
+                chunk = await file.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > config.MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload exceeds maximum allowed size ({config.MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
+                    )
+                if len(first_head) < 32:
+                    first_head += chunk[: 32 - len(first_head)]
+                out_f.write(chunk)
+                h.update(chunk)
+
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        if not _sniff_media_magic(first_head, is_video):
+            raise HTTPException(status_code=400, detail=f"File content does not match expected {mtype} format")
+
+        meta = await asyncio.to_thread(thumbs.probe_media_metadata, dest)
+        async with _THUMB_SEM:
+            await asyncio.to_thread(thumbs.generate_thumbnail, mid, mtype, local_rel)
+        display_name = name.strip() if (name and name.strip()) else Path(orig_name).stem
+
+        conn = db.get_conn()
+        try:
+            db.begin_immediate(conn)
+            conn.execute(
+                """INSERT INTO media (id, type, name, file_id, local_path, width, height, duration, valid_after, valid_before, sha256, bytes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    mid, mtype, display_name, mid, local_rel,
+                    meta.get("width"), meta.get("height"), meta.get("duration"),
+                    valid_after or None, valid_before or None, h.hexdigest(), total,
+                ),
+            )
+            db.bump_pending_changes(conn)
+            db.log_activity(conn, f"uploaded {mtype}", "Media", display_name, f"{total / (1024*1024):.1f} MB", actor=auth.format_actor(user))
+            conn.commit()
+            committed = True
+            created = db.row_to_media(conn.execute("SELECT * FROM media WHERE id = ?", (mid,)).fetchone())
+            created["thumb_url"] = f"/media/{mid}/thumb"
+        finally:
+            conn.close()
+        return created
     finally:
-        conn.close()
-    return created
+        if not committed:
+            try:
+                dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                thumbs.thumb_path_for(mid).unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -1792,6 +2171,51 @@ async def api_list_alerts():
     try:
         scheduler.get_active_alerts(conn, datetime.now(scheduler.TZ))
         return db.list_all(conn, "emergency_alerts", db.row_to_alert)
+    finally:
+        conn.close()
+
+
+class AlertCreateBody(BaseModel):
+    name: str
+    headline: Optional[str] = None
+    default_url: str
+    default_duration: int = 14400
+    target_group_id: Optional[int] = None
+    target_screen_ids: List[str] = []
+    enter_transition_type: str = "fade"
+    enter_transition_ms: int = 600
+    exit_transition_type: str = "fade"
+    exit_transition_ms: int = 600
+
+
+@app.post("/api/alerts")
+async def api_create_alert(body: AlertCreateBody, user: dict = Depends(auth.require_mis)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Alert name is required")
+    try:
+        clean_url = sanitize.validate_http_url(body.default_url, allow_empty=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    ent_t, ent_ms = _normalize_transition(body.enter_transition_type, body.enter_transition_ms, "fade", 600)
+    ext_t, ext_ms = _normalize_transition(body.exit_transition_type, body.exit_transition_ms, "fade", 600)
+    dur = max(10, min(604800, int(body.default_duration)))
+    headline = (body.headline or name).strip() or name
+    target_type = "group" if body.target_group_id is not None else "screens"
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        cur = conn.execute(
+            """INSERT INTO emergency_alerts
+               (name, headline, target_type, default_url, default_duration, target_group_id, target_screen_ids_json,
+                enter_transition_type, enter_transition_ms, exit_transition_type, exit_transition_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (name, headline, target_type, clean_url, dur, body.target_group_id, json.dumps(body.target_screen_ids), ent_t, ent_ms, ext_t, ext_ms),
+        )
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "created", "Alert", name, clean_url, actor=auth.format_actor(user))
+        conn.commit()
+        return db.row_to_alert(conn.execute("SELECT * FROM emergency_alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
     finally:
         conn.close()
 
@@ -1810,6 +2234,7 @@ class AlertUpdateBody(BaseModel):
 async def api_update_alert(alert_id: int, body: AlertUpdateBody, user: dict = Depends(auth.require_mis)):
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         row = conn.execute("SELECT * FROM emergency_alerts WHERE id = ?", (alert_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Alert not found")
@@ -1825,8 +2250,14 @@ async def api_update_alert(alert_id: int, body: AlertUpdateBody, user: dict = De
             "fade", 600,
         )
         new_headline = body.headline.strip() if body.headline is not None else a["headline"]
-        new_url = body.default_url.strip() if body.default_url is not None else a["default_url"]
-        new_dur = max(60, int(body.default_duration)) if body.default_duration is not None else a["default_duration"]
+        if body.default_url is not None:
+            try:
+                new_url = sanitize.validate_http_url(body.default_url, allow_empty=False)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        else:
+            new_url = a["default_url"]
+        new_dur = max(10, min(604800, int(body.default_duration))) if body.default_duration is not None else a["default_duration"]
         conn.execute(
             """UPDATE emergency_alerts
                SET headline=?, default_url=?, default_duration=?,
@@ -1849,6 +2280,28 @@ async def api_update_alert(alert_id: int, body: AlertUpdateBody, user: dict = De
     return updated
 
 
+@app.delete("/api/alerts/{alert_id}")
+async def api_delete_alert(alert_id: int, user: dict = Depends(auth.require_mis)):
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        row = conn.execute("SELECT * FROM emergency_alerts WHERE id = ?", (alert_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        a = db.row_to_alert(row)
+        targets = yodeck_compat._target_ids_for_alert(conn, a)
+        was_active = bool(a.get("active"))
+        conn.execute("DELETE FROM emergency_alerts WHERE id = ?", (alert_id,))
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "deleted", "Alert", a["name"], f"id={alert_id}", actor=auth.format_actor(user))
+        conn.commit()
+    finally:
+        conn.close()
+    if was_active:
+        await hub.push_refresh(reason=f"alert:{alert_id}:deleted", target_screen_ids=targets)
+    return {"deleted": alert_id}
+
+
 class AlertTriggerBody(BaseModel):
     duration: Optional[int] = None
     group_id: Optional[int] = None
@@ -1862,6 +2315,7 @@ class AlertTriggerBody(BaseModel):
 async def api_trigger_alert(alert_id: int, body: AlertTriggerBody = AlertTriggerBody(), user: dict = Depends(auth.require_mis)):
     conn = db.get_conn()
     try:
+        db.begin_immediate(conn)
         row = conn.execute("SELECT * FROM emergency_alerts WHERE id = ?", (alert_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Alert not found")
@@ -1876,7 +2330,9 @@ async def api_trigger_alert(alert_id: int, body: AlertTriggerBody = AlertTrigger
             body.exit_transition_ms if body.exit_transition_ms is not None else a["exit_transition_ms"],
             "fade", 600,
         )
-        dur = int(body.duration or a["default_duration"] or 14400)
+        dur = int(body.duration if body.duration is not None else (a["default_duration"] or 14400))
+        if not (10 <= dur <= 604800):
+            raise HTTPException(status_code=422, detail="duration must be between 10 and 604800 seconds")
         gid = body.group_id if body.group_id is not None else a["target_group_id"]
         now_utc = datetime.now(timezone.utc)
         end_utc = now_utc + timedelta(seconds=dur)

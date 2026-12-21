@@ -4,6 +4,7 @@ import concurrent.futures
 import json
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -14,11 +15,18 @@ FFPROBE_BIN = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 
 
 def thumb_path_for(media_id: str) -> Path:
-    return config.THUMBS_DIR / f"{media_id}.jpg"
+    thumbs_root = config.THUMBS_DIR.resolve()
+    safe_id = Path(str(media_id or "")).name
+    if not safe_id or safe_id in (".", "..") or "/" in safe_id or "\\" in safe_id:
+        raise ValueError(f"Invalid media_id for thumbnail: {media_id!r}")
+    dest = (thumbs_root / f"{safe_id}.jpg").resolve()
+    if thumbs_root not in dest.parents:
+        raise ValueError(f"Thumbnail path escapes THUMBS_DIR: {media_id!r}")
+    return dest
 
 
 def probe_media_metadata(file_path: Path) -> Dict[str, Any]:
-    """Extract width, height, and duration (seconds) using ffprobe."""
+    """Extract width, height, and duration (seconds) using ffprobe (local file protocol only)."""
     meta: Dict[str, Any] = {"width": None, "height": None, "duration": None}
     if not Path(FFPROBE_BIN).exists() or not file_path.is_file():
         return meta
@@ -27,6 +35,7 @@ def probe_media_metadata(file_path: Path) -> Dict[str, Any]:
             [
                 FFPROBE_BIN,
                 "-v", "quiet",
+                "-protocol_whitelist", "file",
                 "-print_format", "json",
                 "-show_format",
                 "-show_streams",
@@ -61,7 +70,7 @@ def probe_media_metadata(file_path: Path) -> Dict[str, Any]:
 
 
 def generate_thumbnail(media_id: str, media_type: str, local_path: Optional[str]) -> Optional[Path]:
-    """Generate a 320px-wide JPEG thumbnail for a video or image asset."""
+    """Generate a 320px-wide JPEG thumbnail for a video or image asset (local file protocol only)."""
     if media_type not in ("video", "image") or not local_path:
         return None
     if not Path(FFMPEG_BIN).exists():
@@ -73,13 +82,22 @@ def generate_thumbnail(media_id: str, media_type: str, local_path: Optional[str]
         return None
 
     config.THUMBS_DIR.mkdir(parents=True, exist_ok=True)
-    dest = thumb_path_for(media_id)
-    tmp = dest.with_suffix(".tmp.jpg")
+    try:
+        dest = thumb_path_for(media_id)
+    except ValueError:
+        return None
+    tmp = dest.parent / f".{dest.stem}.{uuid.uuid4().hex[:8]}.tmp.jpg"
 
     attempts = (["-ss", "1"], ["-ss", "0"]) if media_type == "video" else ([],)
     for seek in attempts:
         try:
-            cmd = [FFMPEG_BIN, "-y", "-loglevel", "error", *seek, "-i", str(src), "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4", str(tmp)]
+            cmd = [
+                FFMPEG_BIN, "-y", "-loglevel", "error",
+                "-protocol_whitelist", "file",
+                *seek, "-i", str(src),
+                "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4",
+                str(tmp),
+            ]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
             if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
                 tmp.replace(dest)
@@ -99,7 +117,10 @@ def _process_row(row: Dict[str, Any]) -> Dict[str, Any]:
     mid = row["id"]
     mtype = row["type"]
     local_path = row.get("local_path")
-    dest = thumb_path_for(mid)
+    try:
+        dest = thumb_path_for(mid)
+    except ValueError:
+        return {"id": mid, "thumb_ok": False, "meta": {}}
     thumb_ok = dest.exists() and dest.stat().st_size > 0
     if not thumb_ok:
         res = generate_thumbnail(mid, mtype, local_path)
@@ -107,8 +128,9 @@ def _process_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
     meta: Dict[str, Any] = {}
     if local_path and (row.get("duration") is None or row.get("width") is None or row.get("height") is None):
-        src = (config.MEDIA_DIR.resolve() / local_path).resolve()
-        if src.is_file():
+        media_root = config.MEDIA_DIR.resolve()
+        src = (media_root / local_path).resolve()
+        if media_root in src.parents and src.is_file():
             meta = probe_media_metadata(src)
 
     return {"id": mid, "thumb_ok": thumb_ok, "meta": meta}

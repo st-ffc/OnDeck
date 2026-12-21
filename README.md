@@ -78,6 +78,7 @@ python3 scripts/switch_player.py switch --host 192.0.2.50 --mode yodeck --jump-h
 Sanitized templates are provided under `k8s/`:
 
 ```bash
+cp k8s/10-pvc.example.yaml k8s/10-pvc.yaml
 cp k8s/20-deployment.example.yaml k8s/20-deployment.yaml
 cp k8s/40-ingress.example.yaml k8s/40-ingress.yaml
 cp k8s/deploy.example.sh k8s/deploy.sh
@@ -89,6 +90,7 @@ chmod +x k8s/deploy.sh
 ## Running Tests
 
 ```bash
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest -q tests/test_ondeck.py
 ```
 

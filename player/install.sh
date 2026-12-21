@@ -14,6 +14,7 @@
 set -euo pipefail
 
 SERVER_URL="http://localhost:8080"
+SERVER_URL_EXPLICIT=0
 SCREEN_ID=""
 SCREEN_ID_EXPLICIT=0
 ACTIVATE=0
@@ -21,8 +22,12 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --server) SERVER_URL="$2"; shift 2 ;;
-    --screen-id) SCREEN_ID="$2"; SCREEN_ID_EXPLICIT=1; shift 2 ;;
+    --server)
+      [[ $# -ge 2 ]] || { echo "--server requires a value" >&2; exit 1; }
+      SERVER_URL="$2"; SERVER_URL_EXPLICIT=1; shift 2 ;;
+    --screen-id)
+      [[ $# -ge 2 ]] || { echo "--screen-id requires a value" >&2; exit 1; }
+      SCREEN_ID="$2"; SCREEN_ID_EXPLICIT=1; shift 2 ;;
     --activate) ACTIVATE=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
@@ -63,9 +68,9 @@ install -D -m 0755 "${SRC_DIR}/agent.py" /opt/ondeck-agent/agent.py
 install -D -m 0755 "${SRC_DIR}/ondeck-switch" /usr/local/bin/ondeck-switch
 install -D -m 0644 "${SRC_DIR}/ondeck-agent.service" /etc/systemd/system/ondeck-agent.service
 
-python3 - "$SERVER_URL" "$SCREEN_ID" "$SCREEN_ID_EXPLICIT" "$CACHE_DIR" "$PROFILE_DIR" <<'PYEOF'
+python3 - "$SERVER_URL" "$SERVER_URL_EXPLICIT" "$SCREEN_ID" "$SCREEN_ID_EXPLICIT" "$CACHE_DIR" "$PROFILE_DIR" <<'PYEOF'
 import json, os, sys
-server_url, screen_id, explicit_sid, cache_dir, profile_dir = sys.argv[1:6]
+server_url, explicit_srv, screen_id, explicit_sid, cache_dir, profile_dir = sys.argv[1:7]
 cfg_path = "/etc/ondeck-agent/config.json"
 existing = {}
 if os.path.isfile(cfg_path):
@@ -96,16 +101,20 @@ if existing:
     for k, v in existing.items():
         if k == "screen_id" and explicit_sid == "1" and screen_id:
             continue
-        if k == "server_url":
+        if k == "server_url" and explicit_srv == "1" and server_url:
             continue
         if k in ("cache_dir", "chromium_profile_dir") and cache_dir.startswith("/ds_storage/"):
             continue
         cfg[k] = v
-with open(cfg_path, "w") as f:
+tmp_path = cfg_path + ".tmp"
+with open(tmp_path, "w") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, cfg_path)
 PYEOF
-chmod 0644 /etc/ondeck-agent/config.json
 
 systemctl daemon-reload
 
@@ -118,10 +127,14 @@ elif [[ "$WAS_ACTIVE" -eq 1 ]]; then
   sleep 2
   echo "[*] Restarted active ondeck-agent.service with updated files."
   /usr/local/bin/ondeck-switch status
-else
+elif systemctl list-unit-files digital-signage.service 2>/dev/null | grep -q '^digital-signage.service'; then
   systemctl disable ondeck-agent.service 2>/dev/null || true
   echo "Yodeck remains ACTIVE. Switch anytime with:"
   echo "  sudo ondeck-switch ondeck"
   echo "  sudo ondeck-switch yodeck"
+  /usr/local/bin/ondeck-switch status
+else
+  systemctl disable ondeck-agent.service 2>/dev/null || true
+  echo "OnDeck agent installed (disabled). Activate with: sudo ondeck-switch ondeck"
   /usr/local/bin/ondeck-switch status
 fi
