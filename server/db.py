@@ -185,6 +185,16 @@ def init_db(db_path: Optional[Path] = None) -> None:
             if col not in existing_cols:
                 conn.execute(f"ALTER TABLE screens ADD COLUMN {col} {col_def}")
 
+        # Idempotent backfill: portrait screens imported before the rotation column existed
+        # defaulted to rotation='normal' (and some had orientation overwritten to 'landscape').
+        conn.execute(
+            """UPDATE screens
+                  SET rotation = 'left',
+                      orientation = 'portrait'
+                WHERE (orientation = 'portrait' OR resolution IN ('1080x1920', '2160x3840', '720x1280'))
+                  AND COALESCE(NULLIF(rotation, ''), 'normal') = 'normal'"""
+        )
+
         pl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(playlists)").fetchall()}
         for col, col_def in [
             ("transition_type", "TEXT NOT NULL DEFAULT 'fade'"),

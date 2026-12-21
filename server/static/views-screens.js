@@ -662,6 +662,7 @@
         wifi_5ghz: nc.wifi_5ghz !== false,
         ntp_servers: nc.ntp_servers || "",
         _wifiTouched: false,
+        _rotTouched: false,
       };
     }
     const draft = state.screenDraft;
@@ -674,6 +675,12 @@
     if (hw && !draft._wifiTouched) {
       if (typeof hw.wifi_enabled === "boolean") draft.wifi_enabled = hw.wifi_enabled;
       if (hw.wifi_ssid) draft.wifi_ssid = hw.wifi_ssid;
+    }
+    if (hw && !draft._rotTouched && ["normal", "left", "right", "inverted"].includes(hw.display_rotation)) {
+      draft.rotation = hw.display_rotation;
+      draft.orientation = (hw.display_rotation === "left" || hw.display_rotation === "right") ? "portrait" : "landscape";
+      sc.rotation = draft.rotation;
+      sc.orientation = draft.orientation;
     }
 
     const hasIp = Boolean(sc.ip);
@@ -857,9 +864,12 @@
         </div>
         <div class="yd-form-row">
           <div class="yd-form-label">Screen Orientation</div>
-          <select class="select" id="sd-rot2" style="max-width:320px;">
-            ${ORIENT_OPTIONS.map(([v, l]) => `<option value="${v}" ${draft.rotation === v ? "selected" : ""}>${l}</option>`).join("")}
-          </select>
+          <div>
+            <select class="select" id="sd-rot2" style="max-width:320px;">
+              ${ORIENT_OPTIONS.map(([v, l]) => `<option value="${v}" ${draft.rotation === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+            ${hw && ["normal", "left", "right", "inverted"].includes(hw.display_rotation) ? `<div class="muted" style="margin-top:4px;font-size:12px;">Live on Pi: ${esc((ORIENT_OPTIONS.find(([v]) => v === hw.display_rotation) || [null, hw.display_rotation])[1])}</div>` : ""}
+          </div>
         </div>
         <div class="yd-form-row align-top">
           <div class="yd-form-label">Overscan</div>
@@ -1155,7 +1165,7 @@
     const tagInp = el.querySelector("#sd-tag-inp"); if (tagInp) tagInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addTag(); } });
     el.querySelectorAll("[data-rm-tag]").forEach(b => b.addEventListener("click", () => { draft.tags.splice(Number(b.dataset.rmTag), 1); markDirty(); renderScreenDetail(el); }));
     el.querySelectorAll(".sd-grp").forEach(cb => cb.addEventListener("change", () => { draft.groups = Array.from(el.querySelectorAll(".sd-grp:checked")).map(x => x.value); markDirty(); }));
-    const rot1 = el.querySelector("#sd-rot"); if (rot1) rot1.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; markDirty(); });
+    const rot1 = el.querySelector("#sd-rot"); if (rot1) rot1.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; markDirty(); });
     const osBtn = el.querySelector("#sd-open-sched"); if (osBtn) osBtn.addEventListener("click", () => navigate("schedules", { scheduleScreenId: sc.id }));
 
     // Network tab (DHCP-only!)
@@ -1201,7 +1211,7 @@
 
     // Display & Sound tab
     const resSel = el.querySelector("#sd-res"); if (resSel) resSel.addEventListener("change", (e) => { draft.resolution = e.target.value; markDirty(); });
-    const rot2 = el.querySelector("#sd-rot2"); if (rot2) rot2.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; markDirty(); });
+    const rot2 = el.querySelector("#sd-rot2"); if (rot2) rot2.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; markDirty(); });
     const osEn = el.querySelector("#sd-os-en"); if (osEn) osEn.addEventListener("change", () => { draft.overscan_enabled = osEn.checked; markDirty(); renderScreenDetail(el); });
     [["#sd-os-t", "overscan_top"], ["#sd-os-b", "overscan_bottom"], ["#sd-os-l", "overscan_left"], ["#sd-os-r", "overscan_right"]].forEach(([sel, key]) => {
       const inp = el.querySelector(sel); if (inp) inp.addEventListener("change", () => { draft[key] = parseInt(inp.value, 10) || 0; markDirty(); });

@@ -338,6 +338,7 @@ except Exception:
 disp_out = ""
 disp_mode = ""
 disp_rot = "normal"
+disp_rot_detected = False
 xrandr_modes = []
 try:
     xr = subprocess.check_output(["xrandr", "--current"], env=dict(os.environ, DISPLAY=":0"), stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
@@ -346,6 +347,7 @@ try:
         if " connected" in line:
             disp_out = line.split()[0]
             in_conn = True
+            disp_rot_detected = True
             m_mode = re.search(r"(\d{3,4}x\d{3,4})\+\d+\+\d+\s*(?:\(([a-z\s]+)\))?", line)
             if m_mode:
                 disp_mode = m_mode.group(1)
@@ -360,9 +362,30 @@ try:
                 xrandr_modes.append(mm.group(1))
 except Exception:
     pass
+if not disp_rot_detected:
+    try:
+        if os.path.isfile("/etc/ondeck-agent/config.json"):
+            with open("/etc/ondeck-agent/config.json", "r") as f:
+                cfg_rot = str(json.load(f).get("rotation") or "").strip().lower()
+            if cfg_rot in ("normal", "left", "right", "inverted"):
+                disp_rot = cfg_rot
+                disp_rot_detected = True
+    except Exception:
+        pass
+if not disp_rot_detected:
+    try:
+        if os.path.isfile("/root/.fix_mode.sh"):
+            with open("/root/.fix_mode.sh", "r") as f:
+                fm_txt = f.read()
+            m_fm = re.search(r"--rotate\s+(normal|left|right|inverted)", fm_txt)
+            if m_fm:
+                disp_rot = m_fm.group(1)
+                disp_rot_detected = True
+    except Exception:
+        pass
 info["display_output"] = disp_out
 info["display_mode"] = disp_mode
-info["display_rotation"] = disp_rot
+info["display_rotation"] = disp_rot if disp_rot_detected else ""
 info["hdmi_connected"] = bool(disp_out)
 info["xrandr_modes"] = xrandr_modes
 dp = _run(["vcgencmd", "display_power"])

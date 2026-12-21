@@ -691,10 +691,12 @@ async def api_create_screen(body: ScreenCreateBody, user: dict = Depends(auth.re
     conn = db.get_conn()
     try:
         db.begin_immediate(conn)
+        init_rot = "left" if (body.orientation == "portrait" or body.resolution in ("1080x1920", "2160x3840", "720x1280")) else "normal"
+        init_orient = "portrait" if init_rot in ("left", "right") else body.orientation
         conn.execute(
-            """INSERT INTO screens (id, name, ip, groups_json, resolution, orientation, default_show_id, online_at_export, player_mode, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'ondeck', 'offline')""",
-            (sid, body.name.strip(), clean_ip, json.dumps(body.groups), body.resolution, body.orientation, body.default_show_id or None),
+            """INSERT INTO screens (id, name, ip, groups_json, resolution, orientation, rotation, default_show_id, online_at_export, player_mode, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'ondeck', 'offline')""",
+            (sid, body.name.strip(), clean_ip, json.dumps(body.groups), body.resolution, init_orient, init_rot, body.default_show_id or None),
         )
         if body.groups:
             new_set = set(body.groups)
@@ -1054,13 +1056,28 @@ async def api_screen_device_info(screen_id: str, user: dict = Depends(auth.requi
         raise HTTPException(status_code=400, detail="Screen does not have an IP address configured")
 
     res = await asyncio.to_thread(fleet.get_device_info, sc["ip"])
-    if res.get("ok") and res.get("mode") in ("ondeck", "yodeck") and sc.get("player_mode") != res["mode"]:
-        conn = db.get_conn()
-        try:
-            conn.execute("UPDATE screens SET player_mode = ? WHERE id = ?", (res["mode"], sc["id"]))
-            conn.commit()
-        finally:
-            conn.close()
+    if res.get("ok"):
+        updates: List[str] = []
+        params: List[Any] = []
+        if res.get("mode") in ("ondeck", "yodeck") and sc.get("player_mode") != res["mode"]:
+            updates.append("player_mode = ?")
+            params.append(res["mode"])
+        live_rot = str((res.get("info") or {}).get("display_rotation") or "").strip().lower()
+        if live_rot in ("normal", "left", "right", "inverted"):
+            live_orient = "portrait" if live_rot in ("left", "right") else "landscape"
+            if (sc.get("rotation") or "normal") != live_rot or (sc.get("orientation") or "landscape") != live_orient:
+                updates.append("rotation = ?")
+                params.append(live_rot)
+                updates.append("orientation = ?")
+                params.append(live_orient)
+        if updates:
+            params.append(sc["id"])
+            conn = db.get_conn()
+            try:
+                conn.execute(f"UPDATE screens SET {', '.join(updates)} WHERE id = ?", tuple(params))
+                conn.commit()
+            finally:
+                conn.close()
     return {"screen_id": sc["id"], "name": sc["name"], **res}
 
 

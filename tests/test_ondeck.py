@@ -1933,13 +1933,13 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
 
     from server.main import app
     client = TestClient(app)
-    r_css = client.get("/static/style.css?v=15")
+    r_css = client.get("/static/style.css?v=16")
     assert r_css.status_code == 200
     assert r_css.headers.get("cache-control") == "no-cache"
     assert ".inspector-tabs" in r_css.text
     assert ".yd-rte-wrap" in r_css.text
 
-    r_js = client.get("/static/views-layout-editor.js?v=15")
+    r_js = client.get("/static/views-layout-editor.js?v=16")
     assert r_js.status_code == 200
     assert r_js.headers.get("cache-control") == "no-cache"
     assert "applyNativeCss" in r_js.text and "togglePop" in r_js.text and "colorLuminance" in r_js.text
@@ -2420,3 +2420,97 @@ def test_player_canvas_does_not_flex_shrink_on_4k_layouts():
     assert 'canvas.style.flex = "none";' in scale_block
     assert "canvas.style.minWidth = `${cw}px`;" in scale_block
     assert "canvas.style.minHeight = `${ch}px`;" in scale_block
+
+
+def test_vertical_screen_rotation_backfill_and_device_info_sync(tmp_path):
+    from fastapi.testclient import TestClient
+    from server import db, fleet
+    from server.main import app
+
+    # 1. Idempotent backfill fixes portrait/vertical rows with rotation='normal'
+    #    while preserving explicit rotation='right' and untouched landscape screens
+    test_db = tmp_path / "rot_backfill.db"
+    db.init_db(test_db)
+    conn = db.get_conn(test_db)
+    try:
+        conn.execute(
+            "INSERT INTO screens (id, name, ip, resolution, orientation, rotation, player_mode, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("v1", "Vert Overwritten", "192.0.2.10", "1080x1920", "landscape", "normal", "ondeck", "online"),
+        )
+        conn.execute(
+            "INSERT INTO screens (id, name, ip, resolution, orientation, rotation, player_mode, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("v2", "Vert 4K", "192.0.2.11", "2160x3840", "portrait", "normal", "yodeck", "online"),
+        )
+        conn.execute(
+            "INSERT INTO screens (id, name, ip, resolution, orientation, rotation, player_mode, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("v3", "Vert Right", "192.0.2.12", "1080x1920", "portrait", "right", "yodeck", "online"),
+        )
+        conn.execute(
+            "INSERT INTO screens (id, name, ip, resolution, orientation, rotation, player_mode, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("h1", "Horiz Normal", "192.0.2.13", "1920x1080", "landscape", "normal", "ondeck", "online"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    db.init_db(test_db)
+    conn = db.get_conn(test_db)
+    try:
+        rows = {
+            r["id"]: (r["orientation"], r["rotation"])
+            for r in conn.execute("SELECT id, orientation, rotation FROM screens").fetchall()
+        }
+    finally:
+        conn.close()
+
+    assert rows["v1"] == ("portrait", "left")
+    assert rows["v2"] == ("portrait", "left")
+    assert rows["v3"] == ("portrait", "right")
+    assert rows["h1"] == ("landscape", "normal")
+
+    # 2. device-info syncs live rotation='left' into DB, and ignores empty/undetected rotation
+    client = TestClient(app)
+    mis = _make_cookie("mis", username="rot.admin")
+    sid = "rot_sync_test"
+    rc = client.post(
+        "/api/screens",
+        json={"id": sid, "name": "Rot Sync", "ip": "192.0.2.25", "resolution": "1920x1080", "orientation": "landscape"},
+        cookies=mis,
+    )
+    assert rc.status_code == 200
+
+    orig_get_info = fleet.get_device_info
+    try:
+        fleet.get_device_info = lambda ip: {
+            "ip": ip, "ok": True, "mode": "ondeck", "installed": True,
+            "services": {}, "mgmt": {},
+            "info": {"display_rotation": "left"},
+        }
+        r1 = client.get(f"/api/screens/{sid}/device-info", cookies=mis)
+        assert r1.status_code == 200
+
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT orientation, rotation FROM screens WHERE id = ?", (sid,)).fetchone()
+            assert (row["orientation"], row["rotation"]) == ("portrait", "left")
+        finally:
+            conn.close()
+
+        # Undetected/empty rotation must NOT overwrite portrait back to normal/landscape
+        fleet.get_device_info = lambda ip: {
+            "ip": ip, "ok": True, "mode": "ondeck", "installed": True,
+            "services": {}, "mgmt": {},
+            "info": {"display_rotation": ""},
+        }
+        r2 = client.get(f"/api/screens/{sid}/device-info", cookies=mis)
+        assert r2.status_code == 200
+
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT orientation, rotation FROM screens WHERE id = ?", (sid,)).fetchone()
+            assert (row["orientation"], row["rotation"]) == ("portrait", "left")
+        finally:
+            conn.close()
+    finally:
+        fleet.get_device_info = orig_get_info
+        client.delete(f"/api/screens/{sid}", cookies=mis)
