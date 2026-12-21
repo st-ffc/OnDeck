@@ -93,3 +93,7 @@ chmod +x k8s/deploy.sh
 ```
 
 The test suite generates a self-contained synthetic catalog in a temporary directory and requires no external data or credentials.
+
+## License
+
+Released under the [MIT License](LICENSE).
