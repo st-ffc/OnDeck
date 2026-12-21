@@ -395,7 +395,7 @@
       contentHtml = `<div class="monitor-grid">` + pageList.map(s => {
         const isSel = state.screenSelected.has(s.id);
         const dotCls = s.status === "online" ? "dot-green" : (s.online_at_export ? "dot-amber" : "dot-red");
-        const isPort = s.orientation === "portrait";
+        const isPort = s.orientation === "portrait" || s.rotation === "left" || s.rotation === "right";
         let previewInner = `<div class="monitor-url-badge">${esc(s.active_show_name || "No content assigned")}</div>`;
         if (s.preview_thumb_url) previewInner = `<img src="${esc(s.preview_thumb_url)}" loading="lazy" alt="${esc(s.name)}" />`;
         else if (s.active_url) previewInner = `<div class="monitor-url-badge">Live Web URL<br/><code>${esc(s.active_url.replace(/^https?:\/\//, "").slice(0, 32))}</code></div>`;
@@ -995,6 +995,7 @@
       `;
     }
 
+    const isPortrait = draft.orientation === "portrait" || draft.rotation === "left" || draft.rotation === "right";
     el.innerHTML = `
       <div class="detail-header">
         <div>
@@ -1010,7 +1011,7 @@
       <div class="detail-grid-yodeck">
         <!-- Single Left Card (matches Yodeck!) -->
         <div class="detail-left-card">
-          <div class="detail-preview-box">${previewHtml}</div>
+          <div class="detail-preview-box ${isPortrait ? "portrait" : ""}">${previewHtml}</div>
           ${mis ? `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <div class="segmented">
@@ -1165,7 +1166,11 @@
     const tagInp = el.querySelector("#sd-tag-inp"); if (tagInp) tagInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addTag(); } });
     el.querySelectorAll("[data-rm-tag]").forEach(b => b.addEventListener("click", () => { draft.tags.splice(Number(b.dataset.rmTag), 1); markDirty(); renderScreenDetail(el); }));
     el.querySelectorAll(".sd-grp").forEach(cb => cb.addEventListener("change", () => { draft.groups = Array.from(el.querySelectorAll(".sd-grp:checked")).map(x => x.value); markDirty(); }));
-    const rot1 = el.querySelector("#sd-rot"); if (rot1) rot1.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; markDirty(); });
+    const syncPreviewOrientation = () => {
+      const box = el.querySelector(".detail-preview-box");
+      if (box) box.classList.toggle("portrait", draft.orientation === "portrait" || draft.rotation === "left" || draft.rotation === "right");
+    };
+    const rot1 = el.querySelector("#sd-rot"); if (rot1) rot1.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; syncPreviewOrientation(); markDirty(); });
     const osBtn = el.querySelector("#sd-open-sched"); if (osBtn) osBtn.addEventListener("click", () => navigate("schedules", { scheduleScreenId: sc.id }));
 
     // Network tab (DHCP-only!)
@@ -1211,7 +1216,7 @@
 
     // Display & Sound tab
     const resSel = el.querySelector("#sd-res"); if (resSel) resSel.addEventListener("change", (e) => { draft.resolution = e.target.value; markDirty(); });
-    const rot2 = el.querySelector("#sd-rot2"); if (rot2) rot2.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; markDirty(); });
+    const rot2 = el.querySelector("#sd-rot2"); if (rot2) rot2.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; syncPreviewOrientation(); markDirty(); });
     const osEn = el.querySelector("#sd-os-en"); if (osEn) osEn.addEventListener("change", () => { draft.overscan_enabled = osEn.checked; markDirty(); renderScreenDetail(el); });
     [["#sd-os-t", "overscan_top"], ["#sd-os-b", "overscan_bottom"], ["#sd-os-l", "overscan_left"], ["#sd-os-r", "overscan_right"]].forEach(([sel, key]) => {
       const inp = el.querySelector(sel); if (inp) inp.addEventListener("change", () => { draft[key] = parseInt(inp.value, 10) || 0; markDirty(); });

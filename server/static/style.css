@@ -865,6 +865,12 @@ table.plain-table tr:last-child td { border-bottom: none; }
   aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center;
   position: relative;
 }
+.detail-preview-box.portrait {
+  aspect-ratio: 9 / 16;
+  width: 220px;
+  max-width: 100%;
+  margin: 0 auto;
+}
 .detail-preview-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .detail-preview-box iframe { width: 100%; height: 100%; border: 0; }
 .detail-status-strip {
@@ -1439,7 +1445,8 @@ table.plain-table tr:last-child td { border-bottom: none; }
   padding: 4px 9px; border: 1px solid var(--border-strong);
   border-radius: 5px; font-size: 12px; cursor: pointer; background: var(--surface);
 }
-.preview-iframe-wrap { background: #000; border-radius: 6px; overflow: hidden; width: 100%; height: 60vh; }
+.preview-iframe-wrap { background: #000; border-radius: 6px; overflow: hidden; width: 100%; height: 60vh; margin: 0 auto; }
+.preview-iframe-wrap.portrait { width: auto; height: 70vh; max-height: 760px; max-width: 100%; aspect-ratio: 9 / 16; }
 .preview-iframe-wrap iframe { width: 100%; height: 100%; border: 0; }
 .detail-spinner { color: #cbd5e1; font-size: 13px; text-align: center; padding: 18px; }
 

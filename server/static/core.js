@@ -719,6 +719,7 @@
       return `/player/${encodeURIComponent(screenId)}?${q.toString()}`;
     };
     const tzName = (state.health && state.health.timezone) || "Local Time";
+    const isPortrait = Boolean(sc && (sc.orientation === "portrait" || sc.rotation === "left" || sc.rotation === "right"));
     const safeAlertUrl = safeHttpUrl(alertUrl);
     const alertBannerHtml = safeAlertUrl
       ? `<div style="margin-bottom:10px;padding:8px 12px;border-radius:6px;background:rgba(242,111,38,0.12);border:1px solid rgba(242,111,38,0.35);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
@@ -742,7 +743,7 @@
           </div>
         </div>
         ${alertBannerHtml}
-        <div class="preview-iframe-wrap"><iframe id="prev-iframe" src="${esc(urlFor(defaultAt))}"></iframe></div>
+        <div class="preview-iframe-wrap ${isPortrait ? "portrait" : ""}"><iframe id="prev-iframe" src="${esc(urlFor(defaultAt))}"></iframe></div>
       `,
       onMount: (body) => {
         const dtInp = body.querySelector("#prev-dt-input");

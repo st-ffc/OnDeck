@@ -1933,13 +1933,13 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
 
     from server.main import app
     client = TestClient(app)
-    r_css = client.get("/static/style.css?v=16")
+    r_css = client.get("/static/style.css?v=17")
     assert r_css.status_code == 200
     assert r_css.headers.get("cache-control") == "no-cache"
     assert ".inspector-tabs" in r_css.text
     assert ".yd-rte-wrap" in r_css.text
 
-    r_js = client.get("/static/views-layout-editor.js?v=16")
+    r_js = client.get("/static/views-layout-editor.js?v=17")
     assert r_js.status_code == 200
     assert r_js.headers.get("cache-control") == "no-cache"
     assert "applyNativeCss" in r_js.text and "togglePop" in r_js.text and "colorLuminance" in r_js.text
@@ -2514,3 +2514,17 @@ def test_vertical_screen_rotation_backfill_and_device_info_sync(tmp_path):
     finally:
         fleet.get_device_info = orig_get_info
         client.delete(f"/api/screens/{sid}", cookies=mis)
+
+
+def test_preview_frames_match_screen_orientation():
+    style_css = (ROOT_DIR / "server" / "static" / "style.css").read_text(encoding="utf-8")
+    views_screens = (ROOT_DIR / "server" / "static" / "views-screens.js").read_text(encoding="utf-8")
+    core_js = (ROOT_DIR / "server" / "static" / "core.js").read_text(encoding="utf-8")
+
+    detail_port = style_css.split(".detail-preview-box.portrait {", 1)[1].split("}", 1)[0]
+    modal_port = style_css.split(".preview-iframe-wrap.portrait {", 1)[1].split("}", 1)[0]
+    assert "aspect-ratio: 9 / 16;" in detail_port
+    assert "aspect-ratio: 9 / 16;" in modal_port
+    assert 'detail-preview-box ${isPortrait ? "portrait" : ""}' in views_screens
+    assert 'syncPreviewOrientation()' in views_screens
+    assert 'preview-iframe-wrap ${isPortrait ? "portrait" : ""}' in core_js
