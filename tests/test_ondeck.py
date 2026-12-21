@@ -2406,3 +2406,17 @@ def test_agent_fast_manifest_sync_and_dispmanx_screenshot(tmp_path):
     items2 = state.manifest["regions"][0]["items"]
     assert items2[1]["url"] == "/cache/videos/missing.mp4"
     assert items2[1]["local_path"] == missing_rel
+
+
+def test_player_canvas_does_not_flex_shrink_on_4k_layouts():
+    player_html = (ROOT_DIR / "server" / "static" / "player.html").read_text(encoding="utf-8")
+    player_js = (ROOT_DIR / "server" / "static" / "player.js").read_text(encoding="utf-8")
+
+    canvas_block = player_html.split("#canvas {", 1)[1].split("}", 1)[0]
+    assert "flex: none;" in canvas_block or "flex-shrink: 0" in canvas_block
+    assert "/static/player.js?v=10" in player_html
+
+    scale_block = player_js.split("function applyCanvasScaling(show) {", 1)[1].split("function playPlaylistRegion", 1)[0]
+    assert 'canvas.style.flex = "none";' in scale_block
+    assert "canvas.style.minWidth = `${cw}px`;" in scale_block
+    assert "canvas.style.minHeight = `${ch}px`;" in scale_block

@@ -327,13 +327,19 @@
     if (show && show.canvas_width && show.canvas_height) {
       const cw = show.canvas_width;
       const ch = show.canvas_height;
+      canvas.style.flex = "none";
       canvas.style.width = `${cw}px`;
       canvas.style.height = `${ch}px`;
+      canvas.style.minWidth = `${cw}px`;
+      canvas.style.minHeight = `${ch}px`;
       const scale = Math.min(window.innerWidth / cw, window.innerHeight / ch);
       canvas.style.transform = `scale(${scale})`;
     } else {
+      canvas.style.flex = "";
       canvas.style.width = "100%";
       canvas.style.height = "100%";
+      canvas.style.minWidth = "";
+      canvas.style.minHeight = "";
       canvas.style.transform = "none";
     }
   }
