@@ -159,6 +159,67 @@ def _rule_matches_now(rule: Dict[str, Any], local_now: datetime) -> bool:
     return False
 
 
+def describe_content_target(
+    target_id: Optional[str],
+    shows: Dict[str, Dict[str, Any]],
+    playlists: Dict[str, Dict[str, Any]],
+    media: Dict[str, Dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (display_name, content_type) for a Layout, Playlist, or Media ID."""
+    if not target_id:
+        return None, None
+    sh = shows.get(target_id)
+    if sh:
+        return sh.get("name"), "layout"
+    pl = playlists.get(target_id)
+    if pl:
+        return pl.get("name"), "playlist"
+    mobj = media.get(target_id)
+    if mobj:
+        mtype = str(mobj.get("type") or "").lower()
+        return mobj.get("name"), mtype if mtype in ("image", "video", "url") else "media"
+    return None, None
+
+
+def _resolve_playlist_items(
+    items: List[Dict[str, Any]],
+    all_media: Dict[str, Dict[str, Any]],
+    local_now: datetime,
+    assets_by_id: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    resolved_items: List[Dict[str, Any]] = []
+    for it in sorted(items or [], key=lambda x: x.get("order", 0)):
+        mid = it.get("media_id")
+        mobj = all_media.get(mid)
+        if not mobj:
+            continue
+        if not is_media_active(mobj, local_now):
+            continue
+
+        item_dict = {
+            "media_id": mobj["id"],
+            "name": mobj["name"],
+            "type": mobj["type"],
+            "duration": it.get("duration", -1),
+            "url": mobj["url"] if mobj["type"] == "url" else f"/media/{mobj['id']}",
+            "local_path": mobj.get("local_path"),
+            "sha256": mobj.get("sha256"),
+            "bytes": mobj.get("bytes"),
+        }
+        resolved_items.append(item_dict)
+        if mobj["type"] in ("video", "image") and mobj.get("local_path"):
+            assets_by_id[mobj["id"]] = {
+                "media_id": mobj["id"],
+                "file_id": mobj.get("file_id"),
+                "type": mobj["type"],
+                "local_path": mobj["local_path"],
+                "url": f"/media/{mobj['id']}",
+                "sha256": mobj.get("sha256"),
+                "bytes": mobj.get("bytes"),
+            }
+    return resolved_items
+
+
 def _compute_manifest_version(manifest: Dict[str, Any]) -> str:
     stable = {
         "mode": manifest.get("mode"),
@@ -281,6 +342,9 @@ def resolve_screen_state(
         base["manifest_version"] = _compute_manifest_version(base)
         return base
 
+    all_media = preloaded["media"] if (preloaded and "media" in preloaded) else {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+    all_playlists = preloaded["playlists"] if (preloaded and "playlists" in preloaded) else {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+
     if preloaded and "shows" in preloaded:
         show = preloaded["shows"].get(show_id)
     else:
@@ -288,12 +352,143 @@ def resolve_screen_state(
         show = db.row_to_show(show_row) if show_row else None
 
     if not show:
+        assets_by_id: Dict[str, Dict[str, Any]] = {}
+        pl = all_playlists.get(show_id)
+        if pl:
+            resolved_items = _resolve_playlist_items(pl.get("items") or [], all_media, local_now, assets_by_id)
+            base.update({
+                "mode": "show",
+                "alert": None,
+                "active_rule": {
+                    "id": active_rule["id"],
+                    "name": active_rule["name"],
+                    "rule_type": active_rule["rule_type"],
+                } if active_rule else None,
+                "show": {
+                    "id": pl["id"],
+                    "name": pl["name"],
+                    "canvas_width": 0,
+                    "canvas_height": 0,
+                    "background_color": "#000000",
+                    "content_type": "playlist",
+                },
+                "regions": [{
+                    "kind": "playlist",
+                    "playlist_id": pl["id"],
+                    "playlist_name": pl["name"],
+                    "shuffle": bool(pl.get("shuffle")),
+                    "left": 0,
+                    "top": 0,
+                    "width": 0,
+                    "height": 0,
+                    "zindex": 0,
+                    "transparent": False,
+                    "opacity": 1,
+                    "fit": "fit",
+                    "mute": False,
+                    "gapless": True,
+                    "transition": {
+                        "type": pl.get("transition_type") or "fade",
+                        "duration_ms": int(pl.get("transition_duration_ms") if pl.get("transition_duration_ms") is not None else 500),
+                    },
+                    "items": resolved_items,
+                }],
+                "assets": list(assets_by_id.values()),
+            })
+            base["manifest_version"] = _compute_manifest_version(base)
+            return base
+
+        mobj = all_media.get(show_id)
+        if mobj and is_media_active(mobj, local_now):
+            mtype = str(mobj.get("type") or "").lower()
+            if mtype == "url":
+                try:
+                    safe_url = sanitize.validate_http_url(mobj.get("url"), allow_empty=False)
+                except ValueError:
+                    base.update({"mode": "idle", "alert": None, "active_rule": active_rule, "show": None, "regions": [], "assets": []})
+                    base["manifest_version"] = _compute_manifest_version(base)
+                    return base
+                base.update({
+                    "mode": "show",
+                    "alert": None,
+                    "active_rule": {
+                        "id": active_rule["id"],
+                        "name": active_rule["name"],
+                        "rule_type": active_rule["rule_type"],
+                    } if active_rule else None,
+                    "show": {
+                        "id": mobj["id"],
+                        "name": mobj["name"],
+                        "canvas_width": 0,
+                        "canvas_height": 0,
+                        "background_color": "#000000",
+                        "content_type": "url",
+                    },
+                    "regions": [{
+                        "kind": "url",
+                        "url": safe_url,
+                        "left": 0,
+                        "top": 0,
+                        "width": 0,
+                        "height": 0,
+                        "zindex": 0,
+                        "transparent": False,
+                        "opacity": 1,
+                        "fit": "fit",
+                    }],
+                    "assets": [],
+                })
+                base["manifest_version"] = _compute_manifest_version(base)
+                return base
+            if mtype in ("image", "video"):
+                resolved_items = _resolve_playlist_items(
+                    [{"media_id": mobj["id"], "order": 0, "duration": -1}],
+                    all_media,
+                    local_now,
+                    assets_by_id,
+                )
+                base.update({
+                    "mode": "show",
+                    "alert": None,
+                    "active_rule": {
+                        "id": active_rule["id"],
+                        "name": active_rule["name"],
+                        "rule_type": active_rule["rule_type"],
+                    } if active_rule else None,
+                    "show": {
+                        "id": mobj["id"],
+                        "name": mobj["name"],
+                        "canvas_width": 0,
+                        "canvas_height": 0,
+                        "background_color": "#000000",
+                        "content_type": mtype,
+                    },
+                    "regions": [{
+                        "kind": "playlist",
+                        "playlist_id": None,
+                        "playlist_name": mobj["name"],
+                        "shuffle": False,
+                        "left": 0,
+                        "top": 0,
+                        "width": 0,
+                        "height": 0,
+                        "zindex": 0,
+                        "transparent": False,
+                        "opacity": 1,
+                        "fit": "fit",
+                        "mute": False,
+                        "gapless": True,
+                        "transition": {"type": "none", "duration_ms": 0},
+                        "items": resolved_items,
+                    }],
+                    "assets": list(assets_by_id.values()),
+                })
+                base["manifest_version"] = _compute_manifest_version(base)
+                return base
+
         base.update({"mode": "idle", "alert": None, "active_rule": active_rule, "show": None, "regions": [], "assets": []})
         base["manifest_version"] = _compute_manifest_version(base)
         return base
-
-    all_media = preloaded["media"] if (preloaded and "media" in preloaded) else {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
-    all_playlists = preloaded["playlists"] if (preloaded and "playlists" in preloaded) else {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
 
     resolved_regions = []
     assets_by_id = {}
@@ -328,36 +523,7 @@ def resolve_screen_state(
         if not pl:
             continue
 
-        resolved_items = []
-        for it in sorted(pl.get("items") or [], key=lambda x: x.get("order", 0)):
-            mid = it.get("media_id")
-            mobj = all_media.get(mid)
-            if not mobj:
-                continue
-            if not is_media_active(mobj, local_now):
-                continue
-
-            item_dict = {
-                "media_id": mobj["id"],
-                "name": mobj["name"],
-                "type": mobj["type"],
-                "duration": it.get("duration", -1),
-                "url": mobj["url"] if mobj["type"] == "url" else f"/media/{mobj['id']}",
-                "local_path": mobj.get("local_path"),
-                "sha256": mobj.get("sha256"),
-                "bytes": mobj.get("bytes"),
-            }
-            resolved_items.append(item_dict)
-            if mobj["type"] in ("video", "image") and mobj.get("local_path"):
-                assets_by_id[mobj["id"]] = {
-                    "media_id": mobj["id"],
-                    "file_id": mobj.get("file_id"),
-                    "type": mobj["type"],
-                    "local_path": mobj["local_path"],
-                    "url": f"/media/{mobj['id']}",
-                    "sha256": mobj.get("sha256"),
-                    "bytes": mobj.get("bytes"),
-                }
+        resolved_items = _resolve_playlist_items(pl.get("items") or [], all_media, local_now, assets_by_id)
 
         resolved_regions.append({
             "kind": "playlist",
@@ -395,6 +561,7 @@ def resolve_screen_state(
             "canvas_width": show["canvas_width"],
             "canvas_height": show["canvas_height"],
             "background_color": show.get("background_color") or "#000000",
+            "content_type": "layout",
         },
         "regions": resolved_regions,
         "assets": list(assets_by_id.values()),

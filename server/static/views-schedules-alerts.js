@@ -229,6 +229,7 @@
                 <div style="flex:1;min-width:0;cursor:pointer;" data-edit-rule="${r.id}">
                   <div style="font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:${r.enabled ? 1 : 0.5};">${esc(r.name)}</div>
                   <div class="muted" style="font-size:10.5px;">${r.rule_type === "once" ? `Once ${(r.start_at || "").slice(0, 10)}` : `${r.start_time}–${r.end_time}`} &middot; p${r.priority}</div>
+                  ${(() => { const cm = O.contentMeta(r.show_id); const lbl = cm ? `${cm.kindLabel} · ${cm.name}` : (r.show_name || r.show_id); return `<div class="muted" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.85;">${esc(lbl)}</div>`; })()}
                 </div>
                 <input type="checkbox" class="yd-check" title="Enabled" data-toggle-rule="${r.id}" ${r.enabled ? "checked" : ""} />
               </div>`).join("") : `<div class="muted">No events scheduled yet.</div>`}
@@ -238,8 +239,7 @@
             <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.4px;opacity:0.9;">Filler (Default) Content</div>
             <div style="font-weight:700;font-size:13.5px;margin:4px 0 8px;">${esc(sc.default_show_name || "None (Idle)")}</div>
             <select class="select" id="sch-filler-sel" style="width:100%;font-size:12px;padding:5px 7px;">
-              <option value="">(None / Idle)</option>
-              ${state.shows.map(sh => `<option value="${esc(sh.id)}" ${sc.default_show_id === sh.id ? "selected" : ""}>${esc(sh.name)}</option>`).join("")}
+              ${O.contentSelectOptionsHtml(sc.default_show_id, { allowEmpty: true })}
             </select>
           </div>
         </div>
@@ -327,29 +327,42 @@
   }
 
   function openScheduleRuleModal(rule, defaultScreenId, prefill = {}) {
-    if (!state.shows.length) {
-      toast("Create a Show / Layout first before adding a schedule event.", "err");
+    if (!state.shows.length && !state.playlists.length && !state.media.length) {
+      toast("Upload media or create a layout/playlist first before adding a schedule event.", "err");
       return;
     }
     const isEdit = Boolean(rule);
     const todayStr = isoDate(new Date());
+    const firstContentId = (state.shows[0] && state.shows[0].id) || (state.playlists[0] && state.playlists[0].id) || (state.media[0] && state.media[0].id) || "";
     const r = rule ? JSON.parse(JSON.stringify(rule)) : {
       screen_id: defaultScreenId, name: "", rule_type: "weekly",
       days_of_week: prefill.days_of_week || [0, 1, 2, 3, 4],
       start_time: prefill.start_time || "11:00", end_time: prefill.end_time || "15:00",
       start_at: prefill.start_at || `${todayStr}T09:00:00`,
       end_at: prefill.end_at || `${todayStr}T17:00:00`,
-      show_id: state.shows[0]?.id || "", priority: 20, enabled: true,
+      show_id: firstContentId, priority: 20, enabled: true,
     };
+    const initMeta = isEdit ? O.contentMeta(r.show_id) : null;
+    let contentFilter = initMeta ? initMeta.kind : "all";
 
     const draw = () => {
       openModal({
         title: isEdit ? `Edit Event — ${r.name}` : "New Schedule Event",
         bodyHtml: `
           <div class="yd-section-title">Settings</div>
+          <div class="form-field"><label>Event Name*</label><input class="input" id="sr-name" value="${esc(r.name)}" placeholder="e.g. Friday Lunch" /></div>
           <div class="form-grid">
-            <div class="form-field"><label>Event Name*</label><input class="input" id="sr-name" value="${esc(r.name)}" placeholder="e.g. Friday Lunch" /></div>
-            <div class="form-field"><label>Show / Layout</label><select class="select" id="sr-show">${state.shows.map(sh => `<option value="${esc(sh.id)}" ${r.show_id === sh.id ? "selected" : ""}>${esc(sh.name)}</option>`).join("")}</select></div>
+            <div class="form-field"><label>Content Type</label>
+              <select class="select" id="sr-ctype">
+                <option value="all" ${contentFilter === "all" ? "selected" : ""}>All Content</option>
+                <option value="layout" ${contentFilter === "layout" ? "selected" : ""}>Layouts</option>
+                <option value="playlist" ${contentFilter === "playlist" ? "selected" : ""}>Playlists</option>
+                <option value="image" ${contentFilter === "image" ? "selected" : ""}>Images</option>
+                <option value="video" ${contentFilter === "video" ? "selected" : ""}>Videos</option>
+                <option value="url" ${contentFilter === "url" ? "selected" : ""}>Web Pages</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Content</label><select class="select" id="sr-show">${O.contentSelectOptionsHtml(r.show_id, { filterType: contentFilter })}</select></div>
           </div>
           <div class="yd-section-title" style="margin-top:8px;">Repeat Options</div>
           <div class="form-grid">
@@ -387,7 +400,14 @@
         `,
         onMount: (body, ft) => {
           body.querySelector("#sr-name").addEventListener("input", (e) => { r.name = e.target.value; });
-          body.querySelector("#sr-show").addEventListener("change", (e) => { r.show_id = e.target.value; });
+          const srShow = body.querySelector("#sr-show");
+          const srCtype = body.querySelector("#sr-ctype");
+          srShow.addEventListener("change", (e) => { r.show_id = e.target.value; });
+          srCtype.addEventListener("change", (e) => {
+            contentFilter = e.target.value;
+            srShow.innerHTML = O.contentSelectOptionsHtml(r.show_id, { filterType: contentFilter });
+            r.show_id = srShow.value || "";
+          });
           body.querySelector("#sr-pri").addEventListener("change", (e) => { r.priority = parseInt(e.target.value, 10) || 20; });
           const stEl = body.querySelector("#sr-st"), enEl = body.querySelector("#sr-en");
           const sdEl = body.querySelector("#sr-sd"), edEl = body.querySelector("#sr-ed");
@@ -435,6 +455,7 @@
               end_at: r.rule_type === "once" ? `${body.querySelector("#sr-ed").value}T${body.querySelector("#sr-en").value}:00` : null,
             };
             if (!payload.name) return toast("Event name required.", "err");
+            if (!payload.show_id) return toast("Select a content item to schedule.", "err");
             try {
               if (isEdit) await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
               else await api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });

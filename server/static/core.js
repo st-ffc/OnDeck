@@ -296,6 +296,57 @@
 
   function isMIS() { return Boolean(state.user && state.user.role === "mis"); }
 
+  const CONTENT_KIND_LABELS = {
+    layout: "Layout",
+    playlist: "Playlist",
+    image: "Image",
+    video: "Video",
+    url: "Web Page",
+  };
+
+  function contentMeta(id) {
+    if (!id) return null;
+    const sh = (state.shows || []).find(s => s.id === id);
+    if (sh) return { id: sh.id, name: sh.name, kind: "layout", kindLabel: "Layout" };
+    const pl = (state.playlists || []).find(p => p.id === id);
+    if (pl) return { id: pl.id, name: pl.name, kind: "playlist", kindLabel: "Playlist" };
+    const m = (state.media || []).find(x => x.id === id);
+    if (m) {
+      const k = String(m.type || m.media_type || "").toLowerCase();
+      const kind = ["image", "video", "url"].includes(k) ? k : "image";
+      return { id: m.id, name: m.name, kind, kindLabel: CONTENT_KIND_LABELS[kind] || "Media" };
+    }
+    return null;
+  }
+
+  function contentSelectOptionsHtml(selectedId, opts = {}) {
+    const allowEmpty = Boolean(opts.allowEmpty);
+    const emptyLabel = opts.emptyLabel || "(None / Idle)";
+    const filterType = opts.filterType || "all";
+    const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""));
+    const optHtml = (id, name) => `<option value="${esc(id)}" ${selectedId === id ? "selected" : ""}>${esc(name)}</option>`;
+    const mType = (m) => String(m.type || m.media_type || "").toLowerCase();
+    const groups = [
+      ["layout", "Layouts", (state.shows || []).slice().sort(byName)],
+      ["playlist", "Playlists", (state.playlists || []).slice().sort(byName)],
+      ["image", "Images", (state.media || []).filter(m => mType(m) === "image").sort(byName)],
+      ["video", "Videos", (state.media || []).filter(m => mType(m) === "video").sort(byName)],
+      ["url", "Web Pages", (state.media || []).filter(m => mType(m) === "url").sort(byName)],
+    ];
+    let html = allowEmpty ? `<option value="" ${!selectedId ? "selected" : ""}>${esc(emptyLabel)}</option>` : "";
+    if (filterType !== "all") {
+      const g = groups.find(([k]) => k === filterType);
+      const list = g ? g[2] : [];
+      html += list.map(item => optHtml(item.id, item.name)).join("");
+      return html;
+    }
+    for (const [, label, list] of groups) {
+      if (!list.length) continue;
+      html += `<optgroup label="${esc(label)}">${list.map(item => optHtml(item.id, item.name)).join("")}</optgroup>`;
+    }
+    return html;
+  }
+
   function groupById(id) { return state.groups.find(g => Number(g.id) === Number(id)) || null; }
   function groupByKey(key) { return state.groups.find(g => g.key === key) || null; }
   function screensInActiveGroup() {
@@ -833,6 +884,8 @@
     shortDate,
     isMediaExpired,
     isMIS,
+    contentMeta,
+    contentSelectOptionsHtml,
     groupById,
     groupByKey,
     screensInActiveGroup,

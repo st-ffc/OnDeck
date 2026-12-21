@@ -235,7 +235,7 @@
         <p class="muted" style="margin-top:0;">Enable <strong>Set Value</strong> for each setting you want to apply to all selected screens.</p>
         <div class="yd-form-row">
           <div class="yd-form-label"><label class="toggle-switch"><input type="checkbox" id="be-en-show" /><span class="toggle-track"></span><span>Content</span></label></div>
-          <select class="select" id="be-show" disabled><option value="">(None / Idle)</option>${state.shows.map(sh => `<option value="${esc(sh.id)}">${esc(sh.name)}</option>`).join("")}</select>
+          <select class="select" id="be-show" disabled>${O.contentSelectOptionsHtml("", { allowEmpty: true })}</select>
         </div>
         <div class="yd-form-row">
           <div class="yd-form-label"><label class="toggle-switch"><input type="checkbox" id="be-en-rot" /><span class="toggle-track"></span><span>Orientation</span></label></div>
@@ -1067,11 +1067,10 @@
                 <textarea class="textarea" id="sd-desc" style="min-height:58px;" placeholder="Optional location or display notes">${esc(draft.description)}</textarea>
               </div>` : ""}
             <div class="form-field" style="margin-bottom:0;">
-              <label>Screen Content (Default Show / Layout)</label>
+              <label>Screen Content (Default)</label>
               <div style="display:flex;gap:8px;">
                 <select class="select" id="sd-show" style="flex:1;">
-                  <option value="">(None / Idle)</option>
-                  ${state.shows.map(sh => `<option value="${esc(sh.id)}" ${draft.default_show_id === sh.id ? "selected" : ""}>${esc(sh.name)}</option>`).join("")}
+                  ${O.contentSelectOptionsHtml(draft.default_show_id, { allowEmpty: true })}
                 </select>
                 <button type="button" class="btn btn-sm" id="sd-preview-btn">Preview</button>
               </div>
@@ -1366,8 +1365,8 @@
         <div id="pv-new-wrap" class="${existingScreenId ? "hidden" : ""}">
           <div class="form-grid">
             <div class="form-field"><label>Screen Name*</label><input class="input" id="pv-name" placeholder="e.g. Lobby East 1" /></div>
-            <div class="form-field"><label>Default Show / Layout</label>
-              <select class="select" id="pv-show"><option value="">(None / Idle)</option>${state.shows.map(sh => `<option value="${esc(sh.id)}">${esc(sh.name)}</option>`).join("")}</select>
+            <div class="form-field"><label>Default Content</label>
+              <select class="select" id="pv-show">${O.contentSelectOptionsHtml("", { allowEmpty: true })}</select>
             </div>
           </div>
           <div class="form-field"><label>Screen Groups</label><div class="day-checks">${state.groups.map(g => `<label class="day-check"><input type="checkbox" class="pv-grp" value="${esc(g.key)}" /> ${esc(g.name)}</label>`).join("")}</div></div>
@@ -1486,7 +1485,7 @@
         <div class="form-field"><label>Screen Name*</label><input class="input" id="rs-name" placeholder="e.g. North Bar TV" /></div>
         <div class="form-field"><label>IP Address (optional)</label><input class="input" id="rs-ip" placeholder="e.g. 192.0.2.50" /></div>
         <div class="form-field"><label>Orientation</label><select class="select" id="rs-orient"><option value="landscape">Landscape (1920x1080)</option><option value="portrait">Portrait (1080x1920)</option></select></div>
-        <div class="form-field"><label>Default Layout</label><select class="select" id="rs-show"><option value="">(None / Idle)</option>${state.shows.map(sh => `<option value="${esc(sh.id)}">${esc(sh.name)}</option>`).join("")}</select></div>
+        <div class="form-field"><label>Default Content</label><select class="select" id="rs-show">${O.contentSelectOptionsHtml("", { allowEmpty: true })}</select></div>
       `,
       footerHtml: `<button class="btn btn-gray" id="rs-cancel">Cancel</button><button class="btn btn-primary" id="rs-ok">Register Screen</button>`,
       onMount: (body, ft) => {

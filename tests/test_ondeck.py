@@ -1933,13 +1933,13 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
 
     from server.main import app
     client = TestClient(app)
-    r_css = client.get("/static/style.css?v=17")
+    r_css = client.get("/static/style.css?v=18")
     assert r_css.status_code == 200
     assert r_css.headers.get("cache-control") == "no-cache"
     assert ".inspector-tabs" in r_css.text
     assert ".yd-rte-wrap" in r_css.text
 
-    r_js = client.get("/static/views-layout-editor.js?v=17")
+    r_js = client.get("/static/views-layout-editor.js?v=18")
     assert r_js.status_code == 200
     assert r_js.headers.get("cache-control") == "no-cache"
     assert "applyNativeCss" in r_js.text and "togglePop" in r_js.text and "colorLuminance" in r_js.text
@@ -2528,3 +2528,150 @@ def test_preview_frames_match_screen_orientation():
     assert 'detail-preview-box ${isPortrait ? "portrait" : ""}' in views_screens
     assert 'syncPreviewOrientation()' in views_screens
     assert 'preview-iframe-wrap ${isPortrait ? "portrait" : ""}' in core_js
+
+
+def test_schedule_and_default_content_all_media_types(seeded_env):
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+
+    # Create a dedicated test screen
+    sid = "sched_all_types_scr"
+    assert client.post(
+        "/api/screens",
+        json={"id": sid, "name": "All Types Test", "ip": "192.0.2.77"},
+        cookies=mis,
+    ).status_code == 200
+
+    # Grab seeded media items that are active at the tested timestamps, plus fresh URL & playlist
+    from server import scheduler
+    media_list = client.get("/api/media", cookies=mis).json()
+    img_item = next(m for m in media_list if m["type"] == "image" and scheduler.is_media_active(m, scheduler.parse_dt("2026-12-21T09:30:00-08:00")))
+    vid_item = next(m for m in media_list if m["type"] == "video" and scheduler.is_media_active(m, scheduler.parse_dt("2026-12-21T10:30:00-08:00")))
+    url_res = client.post(
+        "/api/media/url",
+        json={"name": "Promo Dashboard", "url": "https://example.com/promo-dash"},
+        cookies=mis,
+    )
+    assert url_res.status_code == 200
+    url_item = url_res.json()
+    pl_item = client.get("/api/playlists", cookies=mis).json()[0]
+
+    # Nonexistent target must return 404
+    bad = client.post(
+        "/api/schedules",
+        json={
+            "screen_id": sid, "name": "Bad Target", "rule_type": "weekly",
+            "show_id": "does_not_exist_123", "days_of_week": [0, 1, 2, 3, 4, 5, 6],
+            "start_time": "00:00", "end_time": "23:59", "priority": 50,
+        },
+        cookies=mis,
+    )
+    assert bad.status_code == 404
+
+    created_rules = []
+    try:
+        # 1. Schedule Playlist
+        rp = client.post(
+            "/api/schedules",
+            json={
+                "screen_id": sid, "name": "PL Rule", "rule_type": "once",
+                "show_id": pl_item["id"],
+                "start_at": "2026-12-21T08:00:00-08:00", "end_at": "2026-12-21T09:00:00-08:00",
+                "priority": 30,
+            },
+            cookies=mis,
+        )
+        assert rp.status_code == 200
+        created_rules.append(rp.json()["id"])
+        mp = client.get(f"/api/player/{sid}/manifest?at=2026-12-21T08:30:00-08:00", cookies=mis).json()
+        assert mp["mode"] == "show"
+        assert mp["show"]["content_type"] == "playlist"
+        assert mp["show"]["canvas_width"] == 0 and mp["show"]["canvas_height"] == 0
+        assert len(mp["regions"]) == 1 and mp["regions"][0]["kind"] == "playlist"
+        assert mp["regions"][0]["playlist_id"] == pl_item["id"]
+
+        # 2. Schedule single Image
+        ri = client.post(
+            "/api/schedules",
+            json={
+                "screen_id": sid, "name": "Img Rule", "rule_type": "once",
+                "show_id": img_item["id"],
+                "start_at": "2026-12-21T09:00:00-08:00", "end_at": "2026-12-21T10:00:00-08:00",
+                "priority": 30,
+            },
+            cookies=mis,
+        )
+        assert ri.status_code == 200
+        created_rules.append(ri.json()["id"])
+        mi = client.get(f"/api/player/{sid}/manifest?at=2026-12-21T09:30:00-08:00", cookies=mis).json()
+        assert mi["mode"] == "show" and mi["show"]["content_type"] == "image"
+        assert len(mi["regions"]) == 1 and mi["regions"][0]["kind"] == "playlist"
+        assert mi["regions"][0]["items"][0]["media_id"] == img_item["id"]
+        assert any(a["media_id"] == img_item["id"] for a in mi["assets"])
+
+        # 3. Schedule single Video
+        rv = client.post(
+            "/api/schedules",
+            json={
+                "screen_id": sid, "name": "Vid Rule", "rule_type": "once",
+                "show_id": vid_item["id"],
+                "start_at": "2026-12-21T10:00:00-08:00", "end_at": "2026-12-21T11:00:00-08:00",
+                "priority": 30,
+            },
+            cookies=mis,
+        )
+        assert rv.status_code == 200
+        created_rules.append(rv.json()["id"])
+        mv = client.get(f"/api/player/{sid}/manifest?at=2026-12-21T10:30:00-08:00", cookies=mis).json()
+        assert mv["mode"] == "show" and mv["show"]["content_type"] == "video"
+        assert mv["regions"][0]["items"][0]["media_id"] == vid_item["id"]
+        assert mv["regions"][0]["items"][0]["duration"] == -1
+        assert any(a["media_id"] == vid_item["id"] for a in mv["assets"])
+
+        # 4. Schedule Web Page (URL)
+        ru = client.post(
+            "/api/schedules",
+            json={
+                "screen_id": sid, "name": "URL Rule", "rule_type": "once",
+                "show_id": url_item["id"],
+                "start_at": "2026-12-21T11:00:00-08:00", "end_at": "2026-12-21T12:00:00-08:00",
+                "priority": 30,
+            },
+            cookies=mis,
+        )
+        assert ru.status_code == 200
+        created_rules.append(ru.json()["id"])
+        mu = client.get(f"/api/player/{sid}/manifest?at=2026-12-21T11:30:00-08:00", cookies=mis).json()
+        assert mu["mode"] == "show" and mu["show"]["content_type"] == "url"
+        assert len(mu["regions"]) == 1 and mu["regions"][0]["kind"] == "url"
+        assert mu["regions"][0]["url"] == "https://example.com/promo-dash"
+
+        # 5. GET /api/schedules resolves names & content_type for all rules
+        scheds = client.get(f"/api/schedules?screen_id={sid}", cookies=mis).json()
+        by_name = {r["name"]: r for r in scheds}
+        assert by_name["PL Rule"]["content_type"] == "playlist" and by_name["PL Rule"]["show_name"] == pl_item["name"]
+        assert by_name["Img Rule"]["content_type"] == "image" and by_name["Img Rule"]["show_name"] == img_item["name"]
+        assert by_name["Vid Rule"]["content_type"] == "video" and by_name["Vid Rule"]["show_name"] == vid_item["name"]
+        assert by_name["URL Rule"]["content_type"] == "url" and by_name["URL Rule"]["show_name"] == "Promo Dashboard"
+
+        # 6. Default (filler) content set directly to a Web Page resolves when no rule matches
+        assert client.patch(f"/api/screens/{sid}", json={"default_show_id": url_item["id"]}, cookies=mis).status_code == 200
+        screens = client.get("/api/screens", cookies=mis).json()
+        sc = next(s for s in screens if s["id"] == sid)
+        assert sc["default_show_name"] == "Promo Dashboard"
+        assert sc["default_content_type"] == "url"
+        mdef = client.get(f"/api/player/{sid}/manifest?at=2026-12-21T20:00:00-08:00", cookies=mis).json()
+        assert mdef["mode"] == "show" and mdef["show"]["content_type"] == "url"
+
+        # 7. Deleting scheduled media returns 409 without force, cleans up with force=true
+        d_blk = client.delete(f"/api/media/{url_item['id']}", cookies=mis)
+        assert d_blk.status_code == 409
+        d_ok = client.delete(f"/api/media/{url_item['id']}?force=true", cookies=mis)
+        assert d_ok.status_code == 200
+        scheds_after = client.get(f"/api/schedules?screen_id={sid}", cookies=mis).json()
+        assert all(r["show_id"] != url_item["id"] for r in scheds_after)
+    finally:
+        for rid in created_rules:
+            client.delete(f"/api/schedules/{rid}", cookies=mis)
+        client.delete(f"/api/media/{url_item['id']}?force=true", cookies=mis)
+        client.delete(f"/api/screens/{sid}", cookies=mis)

@@ -620,8 +620,11 @@ async def api_list_screens():
         for sc in screens:
             sc["ws_connected"] = hub.is_connected(sc["id"])
             sc["status"] = "online" if (sc["ws_connected"] or db.is_recently_seen(sc.get("last_seen"))) else "offline"
-            sh_def = shows_by_id.get(sc["default_show_id"])
-            sc["default_show_name"] = sh_def["name"] if sh_def else None
+            sh_name, sh_type = scheduler.describe_content_target(
+                sc["default_show_id"], shows_by_id, playlists_by_id, media_by_id
+            )
+            sc["default_show_name"] = sh_name
+            sc["default_content_type"] = sh_type
             sc["schedule_rule_count"] = len(rules_by_screen.get(sc["id"], []))
             manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt, preloaded=preloaded)
             if manifest:
@@ -644,6 +647,10 @@ async def api_list_screens():
                                     thumb_url = f"/media/{it['media_id']}/thumb"
                                 if not first_url and it.get("type") == "url":
                                     first_url = it.get("url")
+                        elif reg.get("kind") == "url":
+                            item_cnt += 1
+                            if not first_url:
+                                first_url = reg.get("url")
                     sc["preview_thumb_url"] = thumb_url
                     sc["active_url"] = first_url
                     sc["active_item_count"] = item_cnt
@@ -1658,13 +1665,33 @@ async def api_delete_playlist(playlist_id: str, force: bool = Query(default=Fals
         for sh in db.list_all(conn, "shows", db.row_to_show):
             if any(r.get("playlist_id") == playlist_id for r in sh["regions"]):
                 refs.append({"id": sh["id"], "name": sh["name"]})
-        if refs and not force:
-            raise HTTPException(status_code=409, detail={"message": "Playlist is used by show(s)", "shows": refs})
+        sched_refs = [
+            {"id": r["id"], "name": r["name"]}
+            for r in conn.execute("SELECT id, name FROM schedule_rules WHERE show_id = ?", (playlist_id,)).fetchall()
+        ]
+        screen_refs = [
+            {"id": r["id"], "name": r["name"]}
+            for r in conn.execute("SELECT id, name FROM screens WHERE default_show_id = ?", (playlist_id,)).fetchall()
+        ]
+        if (refs or sched_refs or screen_refs) and not force:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Playlist is in use by layout(s), schedule(s), or screen(s)",
+                    "shows": refs,
+                    "schedules": sched_refs,
+                    "screens": screen_refs,
+                },
+            )
         if refs and force:
             for sh in db.list_all(conn, "shows", db.row_to_show):
                 new_regs = [r for r in sh["regions"] if r.get("playlist_id") != playlist_id]
                 if len(new_regs) != len(sh["regions"]):
                     conn.execute("UPDATE shows SET regions_json = ? WHERE id = ?", (json.dumps(new_regs), sh["id"]))
+        if force and sched_refs:
+            conn.execute("DELETE FROM schedule_rules WHERE show_id = ?", (playlist_id,))
+        if force and screen_refs:
+            conn.execute("UPDATE screens SET default_show_id = NULL WHERE default_show_id = ?", (playlist_id,))
         conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
         db.bump_pending_changes(conn)
         db.log_activity(conn, "deleted", "Playlist", pname, actor=auth.format_actor(user))
@@ -1800,13 +1827,27 @@ async def api_list_schedules(screen_id: Optional[str] = None):
             rows = conn.execute("SELECT * FROM schedule_rules ORDER BY screen_id, priority DESC, id").fetchall()
         rules = [db.row_to_schedule(r) for r in rows]
         screens = {s["id"]: s["name"] for s in db.list_all(conn, "screens", db.row_to_screen)}
-        shows = {s["id"]: s["name"] for s in db.list_all(conn, "shows", db.row_to_show)}
+        shows_map = {s["id"]: s for s in db.list_all(conn, "shows", db.row_to_show)}
+        playlists_map = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+        media_map = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
         for r in rules:
             r["screen_name"] = screens.get(r["screen_id"], r["screen_id"])
-            r["show_name"] = shows.get(r["show_id"], r["show_id"])
+            t_name, t_type = scheduler.describe_content_target(r["show_id"], shows_map, playlists_map, media_map)
+            r["show_name"] = t_name or r["show_id"]
+            r["content_type"] = t_type or "layout"
         return rules
     finally:
         conn.close()
+
+
+def _content_target_exists(conn: sqlite3.Connection, target_id: str) -> bool:
+    tid = (target_id or "").strip()
+    if not tid:
+        return False
+    for tbl in ("shows", "playlists", "media"):
+        if conn.execute(f"SELECT 1 FROM {tbl} WHERE id = ?", (tid,)).fetchone():
+            return True
+    return False
 
 
 class ScheduleCreateBody(BaseModel):
@@ -1847,6 +1888,8 @@ async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(aut
     conn = db.get_conn()
     try:
         db.begin_immediate(conn)
+        if not _content_target_exists(conn, body.show_id):
+            raise HTTPException(status_code=404, detail="Scheduled content item not found")
         cur = conn.execute(
             """INSERT INTO schedule_rules
                (screen_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
@@ -1878,6 +1921,8 @@ async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict
         existing = conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Schedule rule not found")
+        if not _content_target_exists(conn, body.show_id):
+            raise HTTPException(status_code=404, detail="Scheduled content item not found")
         old_screen_id = existing["screen_id"]
         conn.execute(
             """UPDATE schedule_rules
@@ -2035,8 +2080,24 @@ async def api_delete_media(media_id: str, force: bool = Query(default=False), us
         for pl in db.list_all(conn, "playlists", db.row_to_playlist):
             if any(it.get("media_id") == media_id for it in pl["items"]):
                 refs.append({"id": pl["id"], "name": pl["name"]})
-        if refs and not force:
-            raise HTTPException(status_code=409, detail={"message": "Media is referenced by playlist(s)", "playlists": refs})
+        sched_refs = [
+            {"id": r["id"], "name": r["name"]}
+            for r in conn.execute("SELECT id, name FROM schedule_rules WHERE show_id = ?", (media_id,)).fetchall()
+        ]
+        screen_refs = [
+            {"id": r["id"], "name": r["name"]}
+            for r in conn.execute("SELECT id, name FROM screens WHERE default_show_id = ?", (media_id,)).fetchall()
+        ]
+        if (refs or sched_refs or screen_refs) and not force:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Media is referenced by playlist(s), schedule(s), or screen(s)",
+                    "playlists": refs,
+                    "schedules": sched_refs,
+                    "screens": screen_refs,
+                },
+            )
         if refs and force:
             for pl in db.list_all(conn, "playlists", db.row_to_playlist):
                 filtered = [it for it in pl["items"] if it.get("media_id") != media_id]
@@ -2044,6 +2105,10 @@ async def api_delete_media(media_id: str, force: bool = Query(default=False), us
                     for i, it in enumerate(filtered):
                         it["order"] = i
                     conn.execute("UPDATE playlists SET items_json = ? WHERE id = ?", (json.dumps(filtered), pl["id"]))
+        if force and sched_refs:
+            conn.execute("DELETE FROM schedule_rules WHERE show_id = ?", (media_id,))
+        if force and screen_refs:
+            conn.execute("UPDATE screens SET default_show_id = NULL WHERE default_show_id = ?", (media_id,))
 
         conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
         db.bump_pending_changes(conn)
