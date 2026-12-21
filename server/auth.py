@@ -569,10 +569,21 @@ def _check_same_origin_csrf(request: Request, used_cookie: bool = True) -> None:
     src_port = _effective_port(src_scheme, parsed_src.port)
     exp_port = _effective_port(expected_scheme, parsed_exp.port)
 
-    # Note: TestClient / reverse proxies without X-Forwarded-Proto may see scheme=http while Origin is https;
-    # enforce host + port strictly, and scheme strictly whenever both are present.
-    scheme_mismatch = bool(origin and trust_fwd and src_scheme != expected_scheme)
-    if scheme_mismatch or not src_host or src_host != exp_host or src_port != exp_port:
+    exact_match = bool(src_host and src_scheme == expected_scheme and src_host == exp_host and src_port == exp_port)
+    public_url_match = False
+    if not exact_match and not trust_fwd and config.PUBLIC_URL and src_host and src_host == exp_host:
+        parsed_pub = urlparse(config.PUBLIC_URL)
+        pub_scheme = (parsed_pub.scheme or "").lower()
+        pub_host = (parsed_pub.hostname or "").lower()
+        pub_port = _effective_port(pub_scheme, parsed_pub.port)
+        public_url_match = (
+            pub_scheme in ("http", "https")
+            and src_scheme == pub_scheme
+            and src_host == pub_host
+            and src_port == pub_port
+        )
+
+    if not exact_match and not public_url_match:
         logger.warning(f"CSRF blocked cross-origin {request.method} {request.url.path} origin={source} expected={expected_scheme}://{expected_host}")
         raise HTTPException(status_code=403, detail="Cross-origin request blocked")
 

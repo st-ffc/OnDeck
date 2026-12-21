@@ -680,6 +680,64 @@ def test_rbac_marketing_vs_mis_and_csrf(seeded_env):
     assert r_csrf_scheme.status_code == 403
     r_csrf_ok = client.post("/api/push", cookies=mis, headers={"Origin": "http://ondeck.example.com", "Host": "ondeck.example.com"})
     assert r_csrf_ok.status_code == 200
+    r_csrf_sfs = client.post("/api/push", cookies=mis, headers={"Origin": "http://ondeck.example.com", "Host": "ondeck.example.com", "Sec-Fetch-Site": "cross-site"})
+    assert r_csrf_sfs.status_code == 403
+
+    # Reverse-proxy CSRF checks: trusted proxy honors X-Forwarded-Proto, blocks HTTP downgrade
+    orig_is_trusted = auth._is_trusted_proxy
+    orig_public_url = config.PUBLIC_URL
+    orig_trusted_proxies = config.TRUSTED_PROXIES
+    try:
+        auth._is_trusted_proxy = lambda host: True
+        r_tp_ok = client.post(
+            "/api/push",
+            cookies=mis,
+            headers={
+                "Origin": "https://ondeck.example.com",
+                "Host": "ondeck.example.com",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert r_tp_ok.status_code == 200
+
+        r_tp_downgrade = client.post(
+            "/api/push",
+            cookies=mis,
+            headers={
+                "Origin": "http://ondeck.example.com",
+                "Host": "ondeck.example.com",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert r_tp_downgrade.status_code == 403
+
+        # Without TRUSTED_PROXIES, exact match against configured ONDECK_PUBLIC_URL still succeeds
+        auth._is_trusted_proxy = lambda host: False
+        config.TRUSTED_PROXIES = []
+        config.PUBLIC_URL = "https://ondeck.example.com"
+        r_pub_ok = client.post(
+            "/api/push",
+            cookies=mis,
+            headers={
+                "Origin": "https://ondeck.example.com",
+                "Host": "ondeck.example.com",
+            },
+        )
+        assert r_pub_ok.status_code == 200
+
+        r_pub_evil = client.post(
+            "/api/push",
+            cookies=mis,
+            headers={
+                "Origin": "https://evil.example.com",
+                "Host": "ondeck.example.com",
+            },
+        )
+        assert r_pub_evil.status_code == 403
+    finally:
+        auth._is_trusted_proxy = orig_is_trusted
+        config.PUBLIC_URL = orig_public_url
+        config.TRUSTED_PROXIES = orig_trusted_proxies
 
 
 def test_fleet_parse_status_output():
