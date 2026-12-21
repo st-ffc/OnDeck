@@ -479,6 +479,21 @@
     if (sb) sb.addEventListener("click", () => stopAllAlerts());
   }
 
+  async function stopAllAlerts() {
+    const ok = await confirmModal({
+      title: "Stop All Active Emergency Alerts?",
+      message: "All screens currently showing an emergency broadcast will return to their normal schedule.",
+      confirmLabel: "Stop All Broadcasts",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api("/api/alerts/clear", { method: "POST" });
+      toast("All emergency broadcasts stopped", "ok");
+      await loadAll();
+    } catch (err) { toast(`Failed to stop alerts: ${err.message}`, "err"); }
+  }
+
   let _loadGen = 0;
 
   async function loadAll() {

@@ -1875,13 +1875,13 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
 
     from server.main import app
     client = TestClient(app)
-    r_css = client.get("/static/style.css?v=14")
+    r_css = client.get("/static/style.css?v=15")
     assert r_css.status_code == 200
     assert r_css.headers.get("cache-control") == "no-cache"
     assert ".inspector-tabs" in r_css.text
     assert ".yd-rte-wrap" in r_css.text
 
-    r_js = client.get("/static/views-layout-editor.js?v=14")
+    r_js = client.get("/static/views-layout-editor.js?v=15")
     assert r_js.status_code == 200
     assert r_js.headers.get("cache-control") == "no-cache"
     assert "applyNativeCss" in r_js.text and "togglePop" in r_js.text and "colorLuminance" in r_js.text
@@ -2035,3 +2035,226 @@ def test_code_review_security_and_crud_fixes(seeded_env, monkeypatch, tmp_path):
 
     # 10. ?at= manifest preview requires auth when AUTH_ENABLED=True
     assert client.get("/api/player/192.0.2.98/manifest?at=2026-12-24T12:00:00-08:00").status_code == 401
+
+
+def test_frontend_js_boots_and_renders_all_views():
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const files = [
+  "server/static/core.js",
+  "server/static/views-dashboard.js",
+  "server/static/views-screens.js",
+  "server/static/views-content.js",
+  "server/static/views-layout-editor.js",
+  "server/static/views-schedules-alerts.js",
+];
+
+const html = fs.readFileSync("server/static/index.html", "utf8");
+const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+
+function makeEl(id = "") {
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    style: {},
+    dataset: {},
+    className: "",
+    children: [],
+    classList: {
+      _set: new Set(),
+      add(...c) { c.forEach(x => this._set.add(x)); },
+      remove(...c) { c.forEach(x => this._set.delete(x)); },
+      toggle(c, force) {
+        if (force === undefined) this._set.has(c) ? this._set.delete(c) : this._set.add(c);
+        else if (force) this._set.add(c);
+        else this._set.delete(c);
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    querySelector(sel) { return makeEl(sel); },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    focus() {},
+    click() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; },
+    play() { return Promise.resolve(); },
+    pause() {},
+    load() {},
+  };
+}
+
+const elMap = new Map();
+for (const id of ids) elMap.set(id, makeEl(id));
+
+const mockApi = {
+  "/api/auth/me": {
+    auth_enabled: true,
+    user: { username: "admin", display_name: "Admin", role: "mis" },
+  },
+  "/api/health": { status: "ok", timezone: "America/Los_Angeles", active_alert: false, dirty: false },
+  "/api/screens": [{ id: 1, name: "Screen 1", ip_address: "192.0.2.10", mac: "02:00:00:00:00:01", online: true, status: "online", mode: "ondeck", group_ids: [1], groups: ["lobby"], resolution: "1920x1080", orientation: 0, version: "1.3.0" }],
+  "/api/groups": [{ id: 1, key: "lobby", name: "Lobby", screen_ids: [1] }],
+  "/api/playlists": [{ id: 1, name: "Main Playlist", items: [{ media_id: 1, duration: 10 }], shuffle: false }],
+  "/api/shows": [{ id: 1, name: "Main Layout", width: 1920, height: 1080, regions: [{ id: 1, type: "playlist", playlist_id: 1, x: 0, y: 0, width: 1920, height: 1080, z_index: 1 }] }],
+  "/api/media": [{ id: 1, name: "Welcome.png", media_type: "image", filename: "welcome.png", size_bytes: 12345, url: "/media/welcome.png", duration: 10 }],
+  "/api/schedules": [{ id: 1, name: "Default Schedule", entries: [] }],
+  "/api/alerts": [{ id: 1, name: "Test Alert", active: false, target_type: "all", target_screen_ids: [], headline: "Notice", default_url: "https://example.test/alert" }],
+  "/api/activities?limit=200": [],
+  "/api/provision/defaults": { server_url: "https://example.test", timezone: "America/Los_Angeles" },
+};
+
+const ctx = {
+  console,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  URL,
+  URLSearchParams,
+  Date,
+  Math,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  RegExp,
+  Error,
+  Promise,
+  Map,
+  Set,
+  parseInt,
+  parseFloat,
+  isNaN,
+  isFinite,
+  encodeURIComponent,
+  decodeURIComponent,
+  location: { href: "https://example.test/", origin: "https://example.test", pathname: "/", search: "", hash: "", replace() {}, reload() {} },
+  history: { replaceState() {}, pushState() {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  fetch: async (url) => {
+    const data = Object.prototype.hasOwnProperty.call(mockApi, url) ? mockApi[url] : {};
+    const bodyText = JSON.stringify(data);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => data,
+      text: async () => bodyText,
+      headers: { get: () => "application/json" },
+    };
+  },
+  alert: () => {},
+  confirm: () => true,
+  prompt: () => "",
+  CustomEvent: class CustomEvent {},
+  Event: class Event {},
+  FormData: class FormData { append() {} },
+  Blob: class Blob {},
+  DOMParser: class DOMParser { parseFromString() { return { body: makeEl("body") }; } },
+  document: {
+    getElementById: (id) => elMap.get(id) || null,
+    querySelector: (sel) => (sel.startsWith("#") ? elMap.get(sel.slice(1)) || null : makeEl(sel)),
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (t) => ({ textContent: t }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    body: makeEl("body"),
+    documentElement: makeEl("html"),
+    title: "OnDeck",
+    activeElement: null,
+  },
+};
+ctx.window = ctx;
+ctx.self = ctx;
+ctx.globalThis = ctx;
+
+vm.createContext(ctx);
+for (const f of files) {
+  vm.runInContext(fs.readFileSync(f, "utf8"), ctx, { filename: f });
+}
+
+const O = ctx.window.OnDeck;
+assert(O && typeof O === "object", "window.OnDeck must be defined");
+assert.strictEqual(typeof O.stopAllAlerts, "function", "stopAllAlerts must be exported as a function");
+for (const [key, val] of Object.entries(O)) {
+  assert.notStrictEqual(val, undefined, `window.OnDeck.${key} must not be undefined`);
+}
+
+(async () => {
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert(O.state.user && O.state.user.role === "mis", "initAuth should load MIS user");
+  for (const v of ["dashboard", "media", "playlists", "layouts", "schedules", "screens", "alerts", "activity"]) {
+    O.navigate(v);
+    const sec = elMap.get(`view-${v}`);
+    assert(sec && sec.innerHTML.trim().length > 0, `view-${v} rendered empty innerHTML`);
+  }
+
+  const phtml = fs.readFileSync("server/static/player.html", "utf8");
+  const pids = new Set([...phtml.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+  const pelMap = new Map();
+  for (const id of pids) pelMap.set(id, makeEl(id));
+  const pctx = {
+    console, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+    URL, URLSearchParams, Date, Math, JSON, Array, Object, String, Number, Boolean, RegExp, Error, Promise, Map, Set,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    location: { href: "https://example.test/player/1", origin: "https://example.test", pathname: "/player/1", search: "", reload() {} },
+    navigator: { onLine: true },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => "{}" }),
+    document: {
+      getElementById: (id) => pelMap.get(id) || null,
+      querySelector: () => makeEl(), querySelectorAll: () => [],
+      createElement: (t) => makeEl(t), addEventListener() {}, removeEventListener() {},
+      body: makeEl("body"), documentElement: makeEl("html"),
+    },
+  };
+  pctx.window = pctx; pctx.self = pctx; pctx.globalThis = pctx;
+  vm.createContext(pctx);
+  vm.runInContext(fs.readFileSync("server/static/player.js", "utf8"), pctx, { filename: "server/static/player.js" });
+
+  const lhtml = fs.readFileSync("server/static/login.html", "utf8");
+  const scriptMatch = lhtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert(scriptMatch, "login.html must contain inline script");
+  const lids = new Set([...lhtml.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+  const lelMap = new Map();
+  for (const id of lids) lelMap.set(id, makeEl(id));
+  const lctx = {
+    console, setTimeout: () => 0, URLSearchParams,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => "{}" }),
+    location: { href: "https://example.test/login", search: "", replace() {} },
+    document: { getElementById: (id) => lelMap.get(id) || null, addEventListener() {} },
+  };
+  lctx.window = lctx;
+  vm.createContext(lctx);
+  vm.runInContext(scriptMatch[1], lctx, { filename: "server/static/login.html" });
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(["node", "-e", script], cwd=str(ROOT_DIR), capture_output=True, text=True)
+    assert proc.returncode == 0, f"Frontend VM boot check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
