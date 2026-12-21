@@ -155,11 +155,16 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
         r = subprocess.run(
             ssh_opts,
             input=stdin_data,
+            env=dict(os.environ, LC_ALL="C", LANG="C"),
             capture_output=True, text=True, timeout=timeout,
         )
         if r.returncode == 0:
             return True, "root_key", r.stdout.strip()
-        err = (r.stderr or r.stdout).strip()
+        err_lines = [
+            ln for ln in (r.stderr or "").splitlines()
+            if "warning: setlocale:" not in ln
+        ]
+        err = ("\n".join(err_lines).strip() or r.stdout.strip())
         if not (r.returncode == 255 and ("Permission denied" in err or "publickey" in err)):
             return False, "root_key", (r.stdout.strip() + "\n" + err).strip()[-800:]
     except Exception as e:
@@ -206,7 +211,11 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
             si.flush()
             si.channel.shutdown_write()
             out = so.read().decode("utf-8", errors="replace").strip()
-            serr = se.read().decode("utf-8", errors="replace").strip()
+            serr_raw = se.read().decode("utf-8", errors="replace")
+            serr = "\n".join(
+                ln for ln in serr_raw.splitlines()
+                if "warning: setlocale:" not in ln
+            ).strip()
             rc = so.channel.recv_exit_status()
         finally:
             if tmp_in:
@@ -465,7 +474,7 @@ print(json.dumps(info))
 """
 
 SCREENSHOT_PY = r"""
-import base64, ctypes, json, os, struct, subprocess, sys, zlib
+import base64, ctypes, json, os, re, struct, subprocess, sys, zlib
 
 def _png_chunk(tag, data):
     return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
@@ -474,6 +483,121 @@ def _encode_png(width, height, rgb_rows):
     raw = b"".join(rgb_rows)
     ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(raw, 1)) + _png_chunk(b"IEND", b"")
+
+def _detect_display_rotation():
+    try:
+        xr = subprocess.check_output(
+            ["xrandr", "--current"],
+            env=dict(os.environ, DISPLAY=":0"),
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="ignore")
+        m = re.search(r"\bconnected\b[^\n]*?\b(left|right|inverted)\b\s*\(", xr)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    try:
+        if os.path.isfile("/etc/ondeck-agent/config.json"):
+            with open("/etc/ondeck-agent/config.json", "r") as f:
+                rot = str(json.load(f).get("rotation") or "").strip().lower()
+            if rot in ("left", "right", "inverted"):
+                return rot
+    except Exception:
+        pass
+    try:
+        if os.path.isfile("/root/.fix_mode.sh"):
+            with open("/root/.fix_mode.sh", "r") as f:
+                txt = f.read()
+            m = re.search(r"--rotate\s+(left|right|inverted)", txt)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+def _capture_dispmanx():
+    class ModeInfo(ctypes.Structure):
+        _fields_ = [
+            ("width", ctypes.c_int32),
+            ("height", ctypes.c_int32),
+            ("transform", ctypes.c_int32),
+            ("input_format", ctypes.c_int32),
+        ]
+
+    class Rect(ctypes.Structure):
+        _fields_ = [
+            ("x", ctypes.c_int32),
+            ("y", ctypes.c_int32),
+            ("width", ctypes.c_int32),
+            ("height", ctypes.c_int32),
+        ]
+
+    bcm = ctypes.CDLL("/opt/vc/lib/libbcm_host.so")
+    bcm.bcm_host_init()
+    dpy = bcm.vc_dispmanx_display_open(0)
+    if not dpy:
+        raise RuntimeError("vc_dispmanx_display_open(0) failed")
+    res = 0
+    try:
+        info = ModeInfo()
+        if bcm.vc_dispmanx_display_get_info(dpy, ctypes.byref(info)) != 0:
+            raise RuntimeError("vc_dispmanx_display_get_info failed")
+        w, h = int(info.width), int(info.height)
+        if w <= 0 or h <= 0:
+            raise RuntimeError("Invalid DispmanX size %dx%d" % (w, h))
+        pitch = ((w * 3) + 63) & ~63
+        res_handle = ctypes.c_uint32(0)
+        # VC_IMAGE_RGB888 = 5
+        res = bcm.vc_dispmanx_resource_create(5, w, h, ctypes.byref(res_handle))
+        if not res:
+            raise RuntimeError("vc_dispmanx_resource_create failed")
+        if bcm.vc_dispmanx_snapshot(dpy, res, 0) != 0:
+            raise RuntimeError("vc_dispmanx_snapshot failed")
+        rect = Rect(0, 0, w, h)
+        buf = ctypes.create_string_buffer(pitch * h)
+        if bcm.vc_dispmanx_resource_read_data(res, ctypes.byref(rect), buf, pitch) != 0:
+            raise RuntimeError("vc_dispmanx_resource_read_data failed")
+        raw = buf.raw if pitch == w * 3 else b"".join(buf.raw[y * pitch : y * pitch + w * 3] for y in range(h))
+    finally:
+        if res:
+            bcm.vc_dispmanx_resource_delete(res)
+        bcm.vc_dispmanx_display_close(dpy)
+
+    rot = _detect_display_rotation()
+    if os.path.exists("/usr/bin/ffmpeg"):
+        vf = []
+        if rot == "left":
+            vf.append("transpose=1")
+        elif rot == "right":
+            vf.append("transpose=2")
+        elif rot == "inverted":
+            vf.append("hflip,vflip")
+        vf.append("scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease")
+        png = subprocess.check_output(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (w, h), "-i", "pipe:0", "-vf", ",".join(vf), "-f", "image2", "-vcodec", "png", "-"],
+            input=raw,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        if png.startswith(b"\x89PNG"):
+            pw, ph = struct.unpack("!II", png[16:24])
+            return pw, ph, png
+
+    step = max(1, (max(w, h) + 959) // 960)
+    out_w = (w + step - 1) // step
+    out_h = (h + step - 1) // step
+    rows = []
+    for y in range(0, h, step):
+        base = y * w * 3
+        line = bytearray(1 + out_w * 3)
+        pos = 1
+        for x in range(0, w, step):
+            off = base + x * 3
+            line[pos : pos + 3] = raw[off : off + 3]
+            pos += 3
+        rows.append(bytes(line))
+    return out_w, out_h, _encode_png(out_w, out_h, rows)
 
 def _capture_x11():
     class XImage(ctypes.Structure):
@@ -532,7 +656,7 @@ def _capture_x11():
             return s
 
         r_sh, g_sh, b_sh = _shift(img.red_mask), _shift(img.green_mask), _shift(img.blue_mask)
-        step = max(1, w // 960)
+        step = max(1, (max(w, h) + 959) // 960)
         out_w = (w + step - 1) // step
         out_h = (h + step - 1) // step
         rows = []
@@ -570,7 +694,7 @@ def _capture_x11():
     finally:
         xlib.XCloseDisplay(dpy)
 
-# Wayland (cage + grim) screenshot path for tear-free Bookworm/Trixie kiosks
+# 1. Wayland (cage + grim) screenshot path for tear-free Bookworm/Trixie kiosks
 if os.path.exists("/usr/bin/grim") and os.path.isdir("/run/ondeck-wayland"):
     try:
         wl_socks = sorted(f for f in os.listdir("/run/ondeck-wayland") if f.startswith("wayland-") and not f.endswith(".lock"))
@@ -582,7 +706,7 @@ if os.path.exists("/usr/bin/grim") and os.path.isdir("/run/ondeck-wayland"):
                 if os.path.exists("/usr/bin/ffmpeg"):
                     try:
                         scaled = subprocess.check_output(
-                            ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0", "-vf", "scale='min(960,iw)':-1", "-f", "image2", "-vcodec", "png", "-"],
+                            ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0", "-vf", "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease", "-f", "image2", "-vcodec", "png", "-"],
                             input=raw_png, stderr=subprocess.DEVNULL, timeout=10,
                         )
                         if scaled.startswith(b"\x89PNG"):
@@ -595,14 +719,29 @@ if os.path.exists("/usr/bin/grim") and os.path.isdir("/run/ondeck-wayland"):
     except Exception:
         pass
 
-if os.path.exists("/usr/bin/ffmpeg"):
+# 2. Broadcom DispmanX path (Raspbian Buster / omxplayer hardware overlay + Chromium composite)
+has_x0 = os.path.exists("/tmp/.X11-unix/X0")
+has_omx = False
+try:
+    has_omx = subprocess.call(["pgrep", "-x", "omxplayer.bin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+except Exception:
+    pass
+if os.path.exists("/opt/vc/lib/libbcm_host.so") and (has_x0 or has_omx):
+    try:
+        w, h, png = _capture_dispmanx()
+        print(json.dumps({"width": w, "height": h, "png_b64": base64.b64encode(png).decode("ascii"), "method": "dispmanx"}))
+        sys.exit(0)
+    except Exception:
+        pass
+
+# 3. X11 ffmpeg x11grab fallback
+if os.path.exists("/usr/bin/ffmpeg") and has_x0:
     try:
         xr = subprocess.check_output(["xrandr", "--current"], env=dict(os.environ, DISPLAY=":0"), stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
-        import re
         m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", xr)
         sz = f"{m.group(1)}x{m.group(2)}" if m else "1920x1080"
         png = subprocess.check_output(
-            ["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-video_size", sz, "-i", ":0.0", "-frames:v", "1", "-vf", "scale='min(960,iw)':-1", "-f", "image2", "-vcodec", "png", "-"],
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-video_size", sz, "-i", ":0.0", "-frames:v", "1", "-vf", "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease", "-f", "image2", "-vcodec", "png", "-"],
             env=dict(os.environ, DISPLAY=":0"),
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -614,8 +753,26 @@ if os.path.exists("/usr/bin/ffmpeg"):
     except Exception:
         pass
 
-w, h, png = _capture_x11()
-print(json.dumps({"width": w, "height": h, "png_b64": base64.b64encode(png).decode("ascii"), "method": "x11"}))
+# 4. Direct X11 root-window capture fallback + graceful JSON error when display is not up yet
+try:
+    w, h, png = _capture_x11()
+    print(json.dumps({"width": w, "height": h, "png_b64": base64.b64encode(png).decode("ascii"), "method": "x11"}))
+except Exception as exc:
+    has_wl = False
+    if os.path.isdir("/run/ondeck-wayland"):
+        try:
+            has_wl = any(f.startswith("wayland-") and not f.endswith(".lock") for f in os.listdir("/run/ondeck-wayland"))
+        except Exception:
+            pass
+    agent_running = False
+    try:
+        agent_running = subprocess.call(["pgrep", "-f", "ondeck-agent/agent.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    except Exception:
+        pass
+    if not has_x0 and not has_wl and agent_running:
+        print(json.dumps({"error": "Display is still initializing (agent starting kiosk / syncing cache) — retry in a few seconds"}))
+    else:
+        print(json.dumps({"error": str(exc)}))
 """
 
 WIFI_SCAN_PY = r"""
@@ -1107,6 +1264,7 @@ def run_remote_action(
         proc = subprocess.run(
             ssh_cmd,
             input=json.dumps(envelope),
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
             capture_output=True,
             text=True,
             timeout=config.FLEET_SSH_TIMEOUT_SEC,
@@ -1150,6 +1308,8 @@ def run_remote_action(
             try:
                 idx = out_text.find("{")
                 shot = json.loads(out_text[idx:]) if idx != -1 else {}
+                if shot.get("error"):
+                    return {"ip": clean_ip, "ok": False, "auth": auth_used, "output": str(shot["error"]), "png_bytes": b""}
                 png_bytes = base64.b64decode(shot.get("png_b64") or "")
                 if not png_bytes.startswith(b"\x89PNG"):
                     return {"ip": clean_ip, "ok": False, "auth": auth_used, "output": "Invalid PNG captured", "png_bytes": b""}

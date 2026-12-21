@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.3.1"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 logging.basicConfig(
@@ -1068,6 +1068,9 @@ class AgentState(object):
         self.cfg = cfg
         self.lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._bg_sync_lock = threading.Lock()
+        self._bg_sync_running = False
+        self._bg_sync_pending = False
         self.local_token = os.urandom(16).hex()
         self.manifest = None
         self._manifest_gen = 0
@@ -1134,15 +1137,130 @@ class AgentState(object):
                     except Exception:
                         pass
 
+    def _fetch_raw_manifest(self):
+        url = "%s/api/player/%s/manifest" % (
+            self.cfg["server_url"],
+            urllib.parse.quote(str(self.cfg["screen_id"])),
+        )
+        req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _has_missing_assets(self, raw):
+        for asset in raw.get("assets") or []:
+            rel = asset.get("local_path")
+            if not rel:
+                continue
+            try:
+                dest = self.asset_path(rel)
+            except ValueError:
+                continue
+            expected_sha = asset.get("sha256")
+            if not os.path.exists(dest):
+                return True
+            if expected_sha:
+                try:
+                    if self._sha256_cached(dest) != expected_sha:
+                        return True
+                except Exception:
+                    return True
+        return False
+
+    def _publish_manifest(self, raw, allow_uncached_remote=False):
+        local_manifest = json.loads(json.dumps(raw))
+        local_manifest["poll_interval_sec"] = 5
+        srv_base = str(self.cfg.get("server_url") or "").rstrip("/")
+        for reg in local_manifest.get("regions") or []:
+            if reg.get("kind") == "playlist":
+                for it in reg.get("items") or []:
+                    if it.get("type") in ("video", "image") and it.get("local_path"):
+                        lp = it["local_path"]
+                        is_cached = False
+                        try:
+                            is_cached = os.path.isfile(self.asset_path(lp))
+                        except ValueError:
+                            is_cached = False
+                        if is_cached or not allow_uncached_remote:
+                            it["url"] = "/cache/" + lp.lstrip("/")
+                        else:
+                            orig_url = str(it.get("url") or "")
+                            if orig_url.startswith("/"):
+                                it["url"] = srv_base + orig_url
+                            it.pop("local_path", None)
+
+        mode = local_manifest.get("mode")
+        standalone_url = extract_standalone_url(local_manifest)
+        if (mode == "alert" or standalone_url) and self.hw is not None:
+            try:
+                self.hw.stop()
+            except Exception:
+                pass
+        if mode == "alert" and local_manifest.get("alert"):
+            playing = "ALERT: " + str(local_manifest["alert"].get("headline") or "")
+        elif local_manifest.get("show"):
+            playing = str(local_manifest["show"].get("name") or "")
+        else:
+            playing = "idle"
+
+        with self.lock:
+            self._manifest_gen += 1
+            my_gen = self._manifest_gen
+            self.manifest = local_manifest
+            self.current_playing = playing
+
+        _atomic_write_bytes(self.manifest_file, json.dumps(local_manifest).encode("utf-8"))
+        log.info(
+            "Synced manifest: mode=%s playing=%s assets=%d external_url=%s",
+            mode, playing, len(raw.get("assets") or []), standalone_url or "-",
+        )
+        if self.kiosk is not None:
+            try:
+                self.kiosk.reconcile(local_manifest, manifest_gen=my_gen)
+            except Exception as exc:
+                log.warning("Kiosk reconcile error: %s", exc)
+        return local_manifest, my_gen
+
+    def sync_manifest_fast(self):
+        """Fetch and publish manifest immediately without blocking on media downloads."""
+        raw = self._fetch_raw_manifest()
+        self._publish_manifest(raw, allow_uncached_remote=True)
+        return self._has_missing_assets(raw)
+
+    def trigger_background_sync(self):
+        """Start (or coalesce into) a single-flight daemon worker to cache missing assets."""
+        with self._bg_sync_lock:
+            if self._bg_sync_running:
+                self._bg_sync_pending = True
+                return
+            self._bg_sync_running = True
+            self._bg_sync_pending = False
+
+        def _worker():
+            try:
+                while True:
+                    try:
+                        self.sync_once()
+                    except Exception as exc:
+                        log.warning("Background asset sync failed: %s", exc)
+                    with self._bg_sync_lock:
+                        if self._bg_sync_pending:
+                            self._bg_sync_pending = False
+                            continue
+                        self._bg_sync_running = False
+                        break
+            except Exception:
+                with self._bg_sync_lock:
+                    self._bg_sync_running = False
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
     def sync_once(self):
+        re_needs_bg = False
         with self._sync_lock:
-            url = "%s/api/player/%s/manifest" % (
-                self.cfg["server_url"],
-                urllib.parse.quote(str(self.cfg["screen_id"])),
-            )
-            req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+            with self.lock:
+                pre_gen = self._manifest_gen
+            raw = self._fetch_raw_manifest()
 
             # Download & verify any missing assets; isolate per-asset failures
             valid_rels = set()
@@ -1193,48 +1311,27 @@ class AgentState(object):
                     except Exception:
                         pass
 
-            # Rewrite asset URLs to local cache proxy so playback works seamlessly offline
-            local_manifest = json.loads(json.dumps(raw))
-            local_manifest["poll_interval_sec"] = 5
-            for reg in local_manifest.get("regions") or []:
-                if reg.get("kind") == "playlist":
-                    for it in reg.get("items") or []:
-                        if it.get("type") in ("video", "image") and it.get("local_path"):
-                            it["url"] = "/cache/" + it["local_path"].lstrip("/")
-
-            mode = local_manifest.get("mode")
-            standalone_url = extract_standalone_url(local_manifest)
-            if (mode == "alert" or standalone_url) and self.hw is not None:
-                try:
-                    self.hw.stop()
-                except Exception:
-                    pass
-            if mode == "alert" and local_manifest.get("alert"):
-                playing = "ALERT: " + str(local_manifest["alert"].get("headline") or "")
-            elif local_manifest.get("show"):
-                playing = str(local_manifest["show"].get("name") or "")
-            else:
-                playing = "idle"
-
+            # If a newer manifest (e.g. emergency alert) arrived mid-download, re-fetch before publishing
             with self.lock:
-                self._manifest_gen += 1
-                my_gen = self._manifest_gen
-                self.manifest = local_manifest
-                self.current_playing = playing
+                gen_changed = (self._manifest_gen != pre_gen)
+            if gen_changed:
+                try:
+                    raw = self._fetch_raw_manifest()
+                except Exception as exc:
+                    log.warning("Manifest re-fetch after download failed: %s", exc)
+                for asset in raw.get("assets") or []:
+                    rel = asset.get("local_path")
+                    if rel:
+                        valid_rels.add(rel)
+                re_needs_bg = self._has_missing_assets(raw)
 
-            _atomic_write_bytes(self.manifest_file, json.dumps(local_manifest).encode("utf-8"))
+            self._publish_manifest(raw, allow_uncached_remote=re_needs_bg)
             if valid_rels or (raw.get("mode") == "idle"):
                 self._prune_orphaned_cache(valid_rels)
-            log.info(
-                "Synced manifest: mode=%s playing=%s assets=%d external_url=%s",
-                mode, playing, len(raw.get("assets") or []), standalone_url or "-",
-            )
 
-        if self.kiosk is not None:
-            try:
-                self.kiosk.reconcile(local_manifest, manifest_gen=my_gen)
-            except Exception as exc:
-                log.warning("Kiosk reconcile error: %s", exc)
+        if re_needs_bg:
+            with self._bg_sync_lock:
+                self._bg_sync_pending = True
 
     def send_heartbeat(self, agent_version_label=None):
         with self.lock:
@@ -1347,7 +1444,9 @@ def make_handler(state, hw):
                 return
             if path == "/local/sync":
                 try:
-                    state.sync_once()
+                    needs_bg = state.sync_manifest_fast()
+                    if needs_bg:
+                        state.trigger_background_sync()
                     with state.lock:
                         ext = extract_standalone_url(state.manifest)
                     self._send_json({"status": "ok", "external_url": ext})
@@ -2195,9 +2294,11 @@ def main():
         port, updater.local_build_label(), hw.backend, hw.width, hw.height, hw.orientation, kiosk.cdp_port, bool(cfg.get("auto_update", True)),
     )
 
-    # Initial sync attempt BEFORE starting kiosk so active alerts open directly top-level
+    # Fast initial manifest sync BEFORE starting kiosk so active alerts open directly top-level
+    # without blocking Xorg/kiosk launch on multi-minute video downloads.
+    initial_needs_bg = False
     try:
-        state.sync_once()
+        initial_needs_bg = state.sync_manifest_fast()
     except Exception as exc:
         log.warning("Initial sync failed (will retry): %s", exc)
 
@@ -2205,6 +2306,9 @@ def main():
     if cfg.get("launch_kiosk", True):
         kiosk_thread = threading.Thread(target=kiosk.run, daemon=True)
         kiosk_thread.start()
+
+    if initial_needs_bg:
+        state.trigger_background_sync()
 
     sync_int = max(5, int(cfg.get("sync_interval_sec", 30)))
     hb_int = max(10, int(cfg.get("heartbeat_interval_sec", 30)))
@@ -2225,7 +2329,9 @@ def main():
             next_sync = now + eff_sync_int
         if now >= next_sync:
             try:
-                state.sync_once()
+                needs_bg = state.sync_manifest_fast()
+                if needs_bg:
+                    state.trigger_background_sync()
             except Exception as exc:
                 log.warning("Sync failed: %s", exc)
             eff_sync_int = 3 if kiosk.is_external_active() else sync_int

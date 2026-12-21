@@ -1917,7 +1917,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.0"
+    assert mod.AGENT_VERSION == "1.3.1"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1950,7 +1950,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.0"
+    assert mod.AGENT_VERSION == "1.3.1"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -2316,3 +2316,93 @@ for (const [key, val] of Object.entries(O)) {
 """
     proc = subprocess.run(["node", "-e", script], cwd=str(ROOT_DIR), capture_output=True, text=True)
     assert proc.returncode == 0, f"Frontend VM boot check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_agent_fast_manifest_sync_and_dispmanx_screenshot(tmp_path):
+    import ast
+    import hashlib
+    import importlib.util
+    from server import fleet
+
+    # SCREENSHOT_PY (embedded in fleet.REMOTE_EXEC) must be Python 3.7 AST compatible
+    # and support DispmanX + rotation + graceful JSON error
+    remote_ast = ast.parse(fleet.REMOTE_EXEC, feature_version=(3, 7))
+    screenshot_py = None
+    for node in remote_ast.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "SCREENSHOT_PY" for t in node.targets):
+            screenshot_py = ast.literal_eval(node.value)
+            break
+    assert screenshot_py is not None, "SCREENSHOT_PY must be defined in fleet.REMOTE_EXEC"
+    ast.parse(screenshot_py, feature_version=(3, 7))
+    assert "vc_dispmanx_snapshot" in screenshot_py
+    assert "vc_dispmanx_resource_delete" in screenshot_py
+    assert "vc_dispmanx_display_close" in screenshot_py
+    assert "transpose=1" in screenshot_py
+    assert "transpose=2" in screenshot_py
+    assert "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease" in screenshot_py
+    assert '"error":' in screenshot_py
+
+    # Load agent.py and test sync_manifest_fast() non-blocking & asset URL rewrite semantics
+    agent_path = ROOT_DIR / "player" / "agent.py"
+    spec = importlib.util.spec_from_file_location("ondeck_agent_fastsync", str(agent_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cache_dir = tmp_path / "cache"
+    cached_rel = "images/cached.png"
+    cached_file = cache_dir / cached_rel
+    cached_file.parent.mkdir(parents=True, exist_ok=True)
+    cached_bytes = b"cached-png-bytes"
+    cached_file.write_bytes(cached_bytes)
+    cached_sha = hashlib.sha256(cached_bytes).hexdigest()
+
+    missing_rel = "videos/missing.mp4"
+    cfg = {
+        "server_url": "https://ondeck.example.test",
+        "screen_id": "42",
+        "cache_dir": str(cache_dir),
+    }
+    state = mod.AgentState(cfg)
+    sample_raw = {
+        "mode": "show",
+        "show": {"name": "Main Show"},
+        "assets": [
+            {"local_path": cached_rel, "url": "/media/cached", "sha256": cached_sha},
+            {"local_path": missing_rel, "url": "/media/missing", "sha256": "a" * 64},
+        ],
+        "regions": [
+            {
+                "kind": "playlist",
+                "items": [
+                    {"type": "image", "local_path": cached_rel, "url": "/media/cached"},
+                    {"type": "video", "local_path": missing_rel, "url": "/media/missing"},
+                ],
+            }
+        ],
+    }
+    state._fetch_raw_manifest = lambda: sample_raw
+
+    # Hold _sync_lock to prove sync_manifest_fast() does NOT block on downloads
+    assert state._sync_lock.acquire(blocking=False)
+    try:
+        needs_bg = state.sync_manifest_fast()
+    finally:
+        state._sync_lock.release()
+
+    assert needs_bg is True
+    items = state.manifest["regions"][0]["items"]
+    assert items[0]["url"] == "/cache/images/cached.png"
+    assert items[0]["local_path"] == cached_rel
+    assert items[1]["url"] == "https://ondeck.example.test/media/missing"
+    assert "local_path" not in items[1]
+
+    # Once missing asset is cached with matching SHA, sync_manifest_fast() returns False
+    missing_file = cache_dir / missing_rel
+    missing_file.parent.mkdir(parents=True, exist_ok=True)
+    missing_bytes = b"video-bytes"
+    missing_file.write_bytes(missing_bytes)
+    sample_raw["assets"][1]["sha256"] = hashlib.sha256(missing_bytes).hexdigest()
+    assert state.sync_manifest_fast() is False
+    items2 = state.manifest["regions"][0]["items"]
+    assert items2[1]["url"] == "/cache/videos/missing.mp4"
+    assert items2[1]["local_path"] == missing_rel
