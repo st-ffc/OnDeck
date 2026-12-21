@@ -1,0 +1,379 @@
+"""SQLite (WAL mode) persistence layer for the signage server."""
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import config
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS screen_groups (
+    key TEXT PRIMARY KEY,
+    id INTEGER UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    screen_ids_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS media (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,              -- video | image | url
+    name TEXT NOT NULL,
+    file_id TEXT,
+    local_path TEXT,
+    url TEXT,
+    width INTEGER,
+    height INTEGER,
+    duration REAL,
+    valid_after TEXT,
+    valid_before TEXT,
+    valid_slots_json TEXT,           -- JSON list of {days_of_week: "1111111", start: "06:00:00", end: "11:00:00"}
+    sha256 TEXT,
+    bytes INTEGER,
+    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    shuffle INTEGER NOT NULL DEFAULT 0,
+    type TEXT NOT NULL DEFAULT 'mixed',
+    items_json TEXT NOT NULL DEFAULT '[]'  -- [{order, media_id, type, duration}]
+);
+
+CREATE TABLE IF NOT EXISTS shows (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    canvas_width INTEGER,
+    canvas_height INTEGER,
+    regions_json TEXT NOT NULL DEFAULT '[]' -- [{kind: 'playlist'|'html', ...}]
+);
+
+CREATE TABLE IF NOT EXISTS screens (
+    id TEXT PRIMARY KEY,
+    yodeck_screen_id INTEGER,
+    name TEXT NOT NULL,
+    ip TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    groups_json TEXT NOT NULL DEFAULT '[]',
+    resolution TEXT NOT NULL DEFAULT '1920x1080',
+    orientation TEXT NOT NULL DEFAULT 'landscape',
+    default_show_id TEXT,
+    online_at_export INTEGER NOT NULL DEFAULT 1,
+    player_mode TEXT NOT NULL DEFAULT 'yodeck', -- yodeck | selfhosted
+    status TEXT NOT NULL DEFAULT 'offline',
+    last_seen TEXT,
+    last_pushed TEXT,
+    current_playing TEXT,
+    uptime INTEGER,
+    agent_version TEXT
+);
+
+CREATE TABLE IF NOT EXISTS schedule_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    screen_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    rule_type TEXT NOT NULL,         -- weekly | once
+    days_of_week_json TEXT,          -- [0..6] where 0=Mon, 6=Sun (for weekly)
+    start_time TEXT,                 -- HH:MM (for weekly)
+    end_time TEXT,                   -- HH:MM (for weekly)
+    start_at TEXT,                   -- ISO-8601 (for once)
+    end_at TEXT,                     -- ISO-8601 (for once)
+    show_id TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 10,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS emergency_alerts (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    target_type TEXT NOT NULL,       -- group | screens
+    target_group_id INTEGER,
+    target_screen_ids_json TEXT NOT NULL DEFAULT '[]',
+    default_url TEXT NOT NULL,
+    screen_url_overrides_json TEXT NOT NULL DEFAULT '{}',
+    default_duration INTEGER NOT NULL DEFAULT 14400,
+    active INTEGER NOT NULL DEFAULT 0,
+    active_group_id INTEGER,
+    start_time TEXT,
+    end_time TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    actor TEXT NOT NULL DEFAULT 'MIS Admin',
+    action TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_name TEXT NOT NULL,
+    details TEXT DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_schedule_rules_screen ON schedule_rules(screen_id);
+CREATE INDEX IF NOT EXISTS idx_screens_yodeck_id ON screens(yodeck_screen_id);
+CREATE INDEX IF NOT EXISTS idx_screens_ip ON screens(ip);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
+"""
+
+
+def get_conn(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    path = Path(db_path) if db_path else config.DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=OFF")
+    return conn
+
+
+def init_db(db_path: Optional[Path] = None) -> None:
+    conn = get_conn(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        # Safe idempotent additive column migrations for existing deployments
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(screens)").fetchall()}
+        add_cols = [
+            ("description", "TEXT DEFAULT ''"),
+            ("rotation", "TEXT DEFAULT 'normal'"),
+            ("sound_output", "TEXT DEFAULT 'muted'"),
+            ("volume", "INTEGER DEFAULT 0"),
+            ("muted", "INTEGER DEFAULT 1"),
+            ("overscan_json", "TEXT DEFAULT '{}'"),
+            ("network_config_json", "TEXT DEFAULT '{}'"),
+        ]
+        for col, col_def in add_cols:
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE screens ADD COLUMN {col} {col_def}")
+
+        pl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(playlists)").fetchall()}
+        for col, col_def in [
+            ("transition_type", "TEXT NOT NULL DEFAULT 'fade'"),
+            ("transition_duration_ms", "INTEGER NOT NULL DEFAULT 500"),
+        ]:
+            if col not in pl_cols:
+                conn.execute(f"ALTER TABLE playlists ADD COLUMN {col} {col_def}")
+
+        al_cols = {r["name"] for r in conn.execute("PRAGMA table_info(emergency_alerts)").fetchall()}
+        for col, col_def in [
+            ("enter_transition_type", "TEXT NOT NULL DEFAULT 'fade'"),
+            ("enter_transition_ms", "INTEGER NOT NULL DEFAULT 600"),
+            ("exit_transition_type", "TEXT NOT NULL DEFAULT 'fade'"),
+            ("exit_transition_ms", "INTEGER NOT NULL DEFAULT 600"),
+        ]:
+            if col not in al_cols:
+                conn.execute(f"ALTER TABLE emergency_alerts ADD COLUMN {col} {col_def}")
+
+        sh_cols = {r["name"] for r in conn.execute("PRAGMA table_info(shows)").fetchall()}
+        if "background_color" not in sh_cols:
+            conn.execute("ALTER TABLE shows ADD COLUMN background_color TEXT DEFAULT '#000000'")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _loads(val: Optional[str], default: Any) -> Any:
+    if not val:
+        return default
+    try:
+        return json.loads(val)
+    except Exception:
+        return default
+
+
+def row_to_screen(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "yodeck_screen_id": row["yodeck_screen_id"],
+        "name": row["name"],
+        "ip": row["ip"],
+        "description": (row["description"] or "") if "description" in keys else "",
+        "tags": _loads(row["tags_json"], []),
+        "groups": _loads(row["groups_json"], []),
+        "resolution": row["resolution"],
+        "orientation": row["orientation"],
+        "rotation": (row["rotation"] or "normal") if "rotation" in keys else "normal",
+        "sound_output": (row["sound_output"] or "muted") if "sound_output" in keys else "muted",
+        "volume": int(row["volume"]) if ("volume" in keys and row["volume"] is not None) else 0,
+        "muted": bool(row["muted"]) if ("muted" in keys and row["muted"] is not None) else True,
+        "overscan": _loads(row["overscan_json"], {}) if "overscan_json" in keys else {},
+        "network_config": _loads(row["network_config_json"], {}) if "network_config_json" in keys else {},
+        "default_show_id": row["default_show_id"],
+        "online_at_export": bool(row["online_at_export"]),
+        "player_mode": row["player_mode"],
+        "status": row["status"],
+        "last_seen": row["last_seen"],
+        "last_pushed": row["last_pushed"],
+        "current_playing": row["current_playing"],
+        "uptime": row["uptime"],
+        "agent_version": row["agent_version"],
+    }
+
+
+def row_to_group(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "key": row["key"],
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"] or "",
+        "screen_ids": _loads(row["screen_ids_json"], []),
+    }
+
+
+def row_to_media(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "type": row["type"],
+        "name": row["name"],
+        "file_id": row["file_id"],
+        "local_path": row["local_path"],
+        "url": row["url"],
+        "width": row["width"],
+        "height": row["height"],
+        "duration": row["duration"],
+        "valid_after": row["valid_after"],
+        "valid_before": row["valid_before"],
+        "valid_slots": _loads(row["valid_slots_json"], None),
+        "sha256": row["sha256"],
+        "bytes": row["bytes"],
+        "created_at": row["created_at"],
+    }
+
+
+def row_to_playlist(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "shuffle": bool(row["shuffle"]),
+        "type": row["type"],
+        "transition_type": (row["transition_type"] or "fade") if "transition_type" in keys else "fade",
+        "transition_duration_ms": int(row["transition_duration_ms"]) if ("transition_duration_ms" in keys and row["transition_duration_ms"] is not None) else 500,
+        "items": _loads(row["items_json"], []),
+    }
+
+
+def row_to_show(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "canvas_width": row["canvas_width"],
+        "canvas_height": row["canvas_height"],
+        "background_color": (row["background_color"] or "#000000") if "background_color" in keys else "#000000",
+        "regions": _loads(row["regions_json"], []),
+    }
+
+
+def row_to_schedule(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "screen_id": row["screen_id"],
+        "name": row["name"],
+        "rule_type": row["rule_type"],
+        "days_of_week": _loads(row["days_of_week_json"], None),
+        "start_time": row["start_time"],
+        "end_time": row["end_time"],
+        "start_at": row["start_at"],
+        "end_at": row["end_at"],
+        "show_id": row["show_id"],
+        "priority": row["priority"],
+        "enabled": bool(row["enabled"]),
+    }
+
+
+def row_to_alert(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "headline": row["headline"],
+        "target_type": row["target_type"],
+        "target_group_id": row["target_group_id"],
+        "target_screen_ids": _loads(row["target_screen_ids_json"], []),
+        "default_url": row["default_url"],
+        "screen_url_overrides": _loads(row["screen_url_overrides_json"], {}),
+        "default_duration": row["default_duration"],
+        "active": bool(row["active"]),
+        "active_group_id": row["active_group_id"],
+        "start_time": row["start_time"],
+        "end_time": row["end_time"],
+        "enter_transition_type": (row["enter_transition_type"] or "fade") if "enter_transition_type" in keys else "fade",
+        "enter_transition_ms": int(row["enter_transition_ms"]) if ("enter_transition_ms" in keys and row["enter_transition_ms"] is not None) else 600,
+        "exit_transition_type": (row["exit_transition_type"] or "fade") if "exit_transition_type" in keys else "fade",
+        "exit_transition_ms": int(row["exit_transition_ms"]) if ("exit_transition_ms" in keys and row["exit_transition_ms"] is not None) else 600,
+    }
+
+
+def find_screen(conn: sqlite3.Connection, screen_ref: str) -> Optional[Dict[str, Any]]:
+    """Lookup screen by primary id, yodeck_screen_id, or IP."""
+    ref = str(screen_ref).strip()
+    row = conn.execute("SELECT * FROM screens WHERE id = ?", (ref,)).fetchone()
+    if not row and ref.isdigit():
+        row = conn.execute("SELECT * FROM screens WHERE yodeck_screen_id = ?", (int(ref),)).fetchone()
+    if not row:
+        row = conn.execute("SELECT * FROM screens WHERE ip = ?", (ref,)).fetchone()
+    return row_to_screen(row) if row else None
+
+
+def get_group_screen_ids(conn: sqlite3.Connection, group_id: int) -> List[str]:
+    row = conn.execute("SELECT screen_ids_json FROM screen_groups WHERE id = ?", (int(group_id),)).fetchone()
+    return _loads(row["screen_ids_json"], []) if row else []
+
+
+def list_all(conn: sqlite3.Connection, table: str, mapper) -> List[Dict[str, Any]]:
+    rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+    return [mapper(r) for r in rows]
+
+
+def get_pending_changes(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM kv_state WHERE key = 'pending_changes'").fetchone()
+    if not row:
+        return 0
+    try:
+        return int(row["value"])
+    except (TypeError, ValueError):
+        return 0
+
+
+def bump_pending_changes(conn: sqlite3.Connection, delta: int = 1) -> int:
+    cur = get_pending_changes(conn) + delta
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_state (key, value) VALUES ('pending_changes', ?)",
+        (str(cur),),
+    )
+    return cur
+
+
+def reset_pending_changes(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT OR REPLACE INTO kv_state (key, value) VALUES ('pending_changes', '0')")
+
+
+def log_activity(
+    conn: sqlite3.Connection,
+    action: str,
+    entity_type: str,
+    entity_name: str,
+    details: str = "",
+    actor: str = "MIS Admin",
+) -> None:
+    conn.execute(
+        """INSERT INTO activity_log (actor, action, entity_type, entity_name, details)
+           VALUES (?, ?, ?, ?, ?)""",
+        (actor, action, entity_type, entity_name, details or ""),
+    )
+
+
+def list_activities(conn: sqlite3.Connection, limit: int = 50) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, created_at, actor, action, entity_type, entity_name, details FROM activity_log ORDER BY id DESC LIMIT ?",
+        (max(1, min(int(limit), 500)),),
+    ).fetchall()
+    return [dict(r) for r in rows]

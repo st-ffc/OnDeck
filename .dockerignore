@@ -1,0 +1,8 @@
+data/
+migration/raw_fleet_dump.json
+.venv/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/

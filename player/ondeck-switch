@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ondeck-switch — Instant, reversible mode switcher between Yodeck & OnDeck
+#
+# Usage:
+#   ondeck-switch status
+#   ondeck-switch ondeck       (alias: selfhosted)
+#   ondeck-switch yodeck
+#
+# NEVER touches sshd, snmpd, netdaemon, wpa_supplicant, or dhcpcd so management
+# access and SNMP monitoring stay 100% online in both modes.
+# NEVER deletes /etc/yodeck, /usr/share/yodeck, or /ds_storage.
+# ==============================================================================
+set -euo pipefail
+
+MODE="${1:-status}"
+YODECK_UNITS=("yodeckwdg.service" "cb_daemon.service" "digital-signage.service")
+SELF_UNIT="ondeck-agent.service"
+CORE_NET_UNITS=("sshd" "snmpd" "netdaemon.service")
+
+svc_state() {
+  systemctl is-active "$1" 2>/dev/null || echo "inactive"
+}
+
+svc_enabled() {
+  systemctl is-enabled "$1" 2>/dev/null || echo "unknown"
+}
+
+print_status() {
+  local ds_active sa_active active_mode
+  ds_active="$(svc_state digital-signage.service)"
+  sa_active="$(svc_state "$SELF_UNIT")"
+  if [[ "$sa_active" == "active" ]]; then
+    active_mode="ondeck"
+  elif [[ "$ds_active" == "active" ]]; then
+    active_mode="yodeck"
+  else
+    active_mode="stopped"
+  fi
+
+  echo "MODE=${active_mode}"
+  echo "digital-signage.service=$(svc_state digital-signage.service)/$(svc_enabled digital-signage.service)"
+  echo "yodeckwdg.service=$(svc_state yodeckwdg.service)/$(svc_enabled yodeckwdg.service)"
+  echo "cb_daemon.service=$(svc_state cb_daemon.service)/$(svc_enabled cb_daemon.service)"
+  echo "${SELF_UNIT}=$(svc_state "$SELF_UNIT")/$(svc_enabled "$SELF_UNIT")"
+  for u in "${CORE_NET_UNITS[@]}"; do
+    echo "mgmt:${u}=$(svc_state "$u")"
+  done
+}
+
+stop_yodeck_leftovers() {
+  pkill -f "/usr/share/yodeck/digital_signage" 2>/dev/null || true
+  pkill -f "/usr/share/yodeck/ds_app/" 2>/dev/null || true
+  pkill -f "/usr/bin/digital-signage-start.sh" 2>/dev/null || true
+  pkill -f "/usr/bin/omxplayer" 2>/dev/null || true
+  killall Xorg 2>/dev/null || true
+  sleep 1
+  rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+}
+
+switch_ondeck() {
+  echo "[*] Switching to ONDECK mode (non-destructive)..."
+  # 1. Stop & mask Yodeck watchdog FIRST so it cannot restart Yodeck or reboot Pi
+  for u in "${YODECK_UNITS[@]}"; do
+    systemctl stop "$u" 2>/dev/null || true
+    systemctl disable "$u" 2>/dev/null || true
+    systemctl mask "$u" 2>/dev/null || true
+  done
+  stop_yodeck_leftovers
+
+  # 2. Unmask, enable & start OnDeck agent
+  systemctl daemon-reload
+  systemctl unmask "$SELF_UNIT" 2>/dev/null || true
+  systemctl enable "$SELF_UNIT"
+  systemctl restart "$SELF_UNIT"
+  sleep 2
+  print_status
+}
+
+switch_yodeck() {
+  echo "[*] Switching back to YODECK mode (non-destructive)..."
+  # 1. Stop & disable OnDeck agent
+  systemctl stop "$SELF_UNIT" 2>/dev/null || true
+  systemctl disable "$SELF_UNIT" 2>/dev/null || true
+  pkill -f "/opt/ondeck-agent/agent.py" 2>/dev/null || true
+  pkill -f "ondeck/chromium" 2>/dev/null || true
+  pkill -f "omxplayer" 2>/dev/null || true
+  killall Xorg 2>/dev/null || true
+  sleep 1
+  rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+
+  # 2. Unmask, re-enable & start original Yodeck services
+  for u in "digital-signage.service" "cb_daemon.service" "yodeckwdg.service"; do
+    systemctl unmask "$u" 2>/dev/null || true
+  done
+  systemctl daemon-reload
+  systemctl enable digital-signage.service 2>/dev/null || true
+  systemctl start cb_daemon.service 2>/dev/null || true
+  systemctl start yodeckwdg.service 2>/dev/null || true
+  systemctl start digital-signage.service
+  sleep 2
+  print_status
+}
+
+case "$MODE" in
+  status)
+    print_status
+    ;;
+  ondeck|selfhosted)
+    switch_ondeck
+    ;;
+  yodeck)
+    switch_yodeck
+    ;;
+  *)
+    echo "Usage: ondeck-switch {status|ondeck|yodeck}" >&2
+    exit 1
+    ;;
+esac

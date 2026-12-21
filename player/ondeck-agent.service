@@ -1,0 +1,18 @@
+[Unit]
+Description=OnDeck Digital Signage Player Agent
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+Conflicts=digital-signage.service getty@tty3.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/ondeck-agent/agent.py /etc/ondeck-agent/config.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

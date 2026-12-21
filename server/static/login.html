@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign In — OnDeck</title>
+  <link rel="stylesheet" href="/static/style.css?v=13" />
+</head>
+<body class="login-page">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="brand-badge login-badge">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="14" rx="2.5"></rect>
+          <path d="M8 21h8M12 18v3"></path>
+          <polygon points="10,8.5 15.5,11 10,13.5" fill="#fff" stroke="none"></polygon>
+        </svg>
+      </div>
+      <div>
+        <div class="login-title">OnDeck</div>
+        <div class="login-subtitle">Self-Hosted Digital Signage</div>
+      </div>
+    </div>
+
+    <div id="login-error" class="login-error hidden" role="alert"></div>
+
+    <form id="login-form" autocomplete="on">
+      <div class="form-field">
+        <label for="username">Active Directory Username</label>
+        <input
+          type="text"
+          id="username"
+          name="username"
+          class="input login-input"
+          placeholder="Enter your username"
+          autocomplete="username"
+          required
+          autofocus
+        />
+      </div>
+      <div class="form-field">
+        <label for="password">Password</label>
+        <input
+          type="password"
+          id="password"
+          name="password"
+          class="input login-input"
+          placeholder="Enter your AD password"
+          autocomplete="current-password"
+          required
+        />
+      </div>
+      <button type="submit" id="login-submit" class="btn-push login-submit">
+        Sign In with Active Directory
+      </button>
+    </form>
+  </div>
+
+  <script>
+    (() => {
+      const form = document.getElementById("login-form");
+      const errBox = document.getElementById("login-error");
+      const submitBtn = document.getElementById("login-submit");
+      const defaultText = submitBtn.textContent;
+
+      function showError(msg) {
+        errBox.textContent = msg;
+        errBox.classList.remove("hidden");
+      }
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errBox.classList.add("hidden");
+        const username = document.getElementById("username").value.trim();
+        const password = document.getElementById("password").value;
+        if (!username || !password) {
+          showError("Please enter your Active Directory username and password.");
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Signing in…";
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
+          });
+          if (!res.ok) {
+            let detail = "Sign in failed. Please check your credentials.";
+            try {
+              const j = await res.json();
+              if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+            } catch {}
+            showError(detail);
+            submitBtn.disabled = false;
+            submitBtn.textContent = defaultText;
+            return;
+          }
+          window.location.href = "/";
+        } catch (err) {
+          showError("Unable to reach OnDeck server. Please try again.");
+          submitBtn.disabled = false;
+          submitBtn.textContent = defaultText;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

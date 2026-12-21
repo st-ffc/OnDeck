@@ -1,0 +1,725 @@
+/* OnDeck — Yodeck-Faithful Schedules (Overview + 24h Calendar + Events Sidebar) & Emergency Alerts Wizard */
+(() => {
+  "use strict";
+  const O = window.OnDeck;
+  const { state, esc, fmtHMS, isMIS, navigate, toast, api, openModal, closeModal, confirmModal, closeAllActionMenus, loadAll } = O;
+  const DAY_NAMES = O.DAY_NAMES || ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const DAY_LETTERS = O.DAY_LETTERS || ["M", "T", "W", "T", "F", "S", "S"];
+  const PALETTE = ["#f26f26", "#2563eb", "#0d9488", "#7c3aed", "#db2777", "#ca8a04", "#059669", "#4f46e5"];
+
+  function colorForRule(r) {
+    const str = String(r.show_id || r.name || "");
+    let h = 0;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+    return PALETTE[Math.abs(h) % PALETTE.length];
+  }
+  function mondayOf(d) {
+    const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const day = (x.getDay() + 6) % 7;
+    x.setDate(x.getDate() - day);
+    return x;
+  }
+  function fmtDateShort(d) {
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  }
+  function isoDate(d) {
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  function isSameDay(a, b) {
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  }
+
+  // -------------------------------------------------------------------------
+  // SCHEDULES — Overview List & 2-Column Editor
+  // -------------------------------------------------------------------------
+  function renderSchedules() {
+    const el = document.getElementById("view-schedules");
+    if (state.scheduleScreenId) { renderScheduleEditor(el); return; }
+
+    const q = state.schedSearch.trim().toLowerCase();
+    const scoped = O.screensInActiveGroup()
+      .filter(s => !q || s.name.toLowerCase().includes(q) || (s.active_show_name || "").toLowerCase().includes(q))
+      .slice()
+      .sort((a, b) => (b.schedule_rule_count || 0) - (a.schedule_rule_count || 0) || a.name.localeCompare(b.name));
+
+    el.innerHTML = `
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="search-wrap"><input type="search" class="input" id="sch-ov-search" placeholder="Search schedules / screens..." value="${esc(state.schedSearch)}" style="width:260px;" />${O.searchIconSvg()}</div>
+        </div>
+        <div class="toolbar-right">
+          <button type="button" class="btn btn-icon" id="sch-ov-refresh" title="Refresh">&#8635;</button>
+        </div>
+      </div>
+      <div class="list-meta-bar">
+        <div><div class="list-meta-title">All Schedules</div><div class="list-meta-sub">${scoped.length} screen schedule(s)</div></div>
+      </div>
+      <div class="yd-table-wrap">
+        <table class="yd-table">
+          <thead><tr><th>Screen / Schedule</th><th>Rules</th><th>Filler (Default) Content</th><th>Active Now</th><th style="width:52px;text-align:right;">Actions</th></tr></thead>
+          <tbody>
+            ${scoped.map(s => `
+              <tr>
+                <td><button type="button" class="name-link" data-open-sched="${esc(s.id)}">${esc(s.name)}</button><div class="muted">${(s.groups || []).join(", ") || "All"}</div></td>
+                <td>${s.schedule_rule_count ? `<span class="pill pill-orange">${s.schedule_rule_count} rule(s)</span>` : `<span class="muted">0 rules</span>`}</td>
+                <td>${s.default_show_name ? esc(s.default_show_name) : `<span class="muted">None (Idle)</span>`}</td>
+                <td>${s.active_show_name ? `<span class="orange-link">${esc(s.active_show_name)}</span>` : `<span class="muted">Idle</span>`}</td>
+                <td style="text-align:right;"><div class="action-menu-wrap"><button type="button" class="btn-icon-dots" data-menu-toggle>&#8942;</button><div class="action-menu-dropdown hidden">
+                  <button type="button" class="action-menu-item" data-sact="edit" data-sid="${esc(s.id)}">Edit Calendar</button>
+                  <button type="button" class="action-menu-item" data-sact="preview" data-sid="${esc(s.id)}">Preview at Time</button>
+                </div></div></td>
+              </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    O.wireMenuToggles && O.wireMenuToggles(el);
+    el.querySelector("#sch-ov-search").addEventListener("input", (e) => { state.schedSearch = e.target.value; renderSchedules(); const n = el.querySelector("#sch-ov-search"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); });
+    el.querySelector("#sch-ov-refresh").addEventListener("click", () => loadAll());
+    el.querySelectorAll("[data-open-sched]").forEach(b => b.addEventListener("click", () => navigate("schedules", { scheduleScreenId: b.dataset.openSched })));
+    el.querySelectorAll("[data-sact]").forEach(b => b.addEventListener("click", () => {
+      closeAllActionMenus();
+      if (b.dataset.sact === "edit") navigate("schedules", { scheduleScreenId: b.dataset.sid });
+      else O.openPreviewModal(b.dataset.sid);
+    }));
+  }
+
+  function renderScheduleEditor(el) {
+    const sid = state.scheduleScreenId;
+    const sc = state.screens.find(s => s.id === sid);
+    if (!sc) { state.scheduleScreenId = null; renderSchedules(); return; }
+    const rules = state.schedules.filter(r => r.screen_id === sid).slice().sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.id - b.id);
+    const anchor = state.schedAnchorDate || new Date();
+    const today = new Date();
+    const mon = mondayOf(anchor);
+    const pxPerHr = 40;
+
+    function eventsForDate(dateObj) {
+      const dayIdx = (dateObj.getDay() + 6) % 7;
+      const dIso = isoDate(dateObj);
+      const out = [];
+      rules.forEach(r => {
+        if (r.rule_type === "weekly" && (r.days_of_week || []).includes(dayIdx)) {
+          const [sh, sm] = (r.start_time || "08:00").split(":").map(Number);
+          const [eh, em] = (r.end_time || "12:00").split(":").map(Number);
+          out.push({ r, sHr: sh + sm / 60, eHr: eh + em / 60, label: `${r.start_time}–${r.end_time}` });
+        } else if (r.rule_type === "once" && r.start_at && r.end_at) {
+          const sDate = r.start_at.slice(0, 10), eDate = r.end_at.slice(0, 10);
+          if (dIso >= sDate && dIso <= eDate) {
+            const st = dIso === sDate ? r.start_at.slice(11, 16) : "00:00";
+            const en = dIso === eDate ? r.end_at.slice(11, 16) : "23:59";
+            const [sh, sm] = st.split(":").map(Number);
+            const [eh, em] = en.split(":").map(Number);
+            out.push({ r, sHr: sh + sm / 60, eHr: eh + em / 60, label: `ONCE ${st}–${en}` });
+          }
+        }
+      });
+      return out;
+    }
+
+    let calTitle = "";
+    let calHtml = "";
+    if (state.schedViewMode === "month") {
+      calTitle = anchor.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+      const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+      const start = mondayOf(first);
+      const cells = [];
+      for (let i = 0; i < 42; i++) {
+        const d = new Date(start); d.setDate(start.getDate() + i);
+        const evs = eventsForDate(d);
+        cells.push(`
+          <div class="month-cell ${d.getMonth() !== anchor.getMonth() ? "other-month" : ""} ${isSameDay(d, today) ? "is-today" : ""}" data-slot-date="${isoDate(d)}" data-slot-day="${(d.getDay() + 6) % 7}">
+            <div style="font-size:11.5px;font-weight:600;color:var(--muted);">${d.getDate()}</div>
+            ${evs.slice(0, 3).map(e => `<div class="month-ev-pill" style="background:${colorForRule(e.r)};opacity:${e.r.enabled ? 1 : 0.45};" data-edit-rule="${e.r.id}">${esc(e.r.name)}</div>`).join("")}
+            ${evs.length > 3 ? `<div class="muted" style="font-size:10px;">+${evs.length - 3} more</div>` : ""}
+          </div>`);
+      }
+      calHtml = `<div class="calendar-header" style="grid-template-columns:repeat(7,1fr);">${DAY_NAMES.map(d => `<div>${d}</div>`).join("")}</div><div class="month-grid">${cells.join("")}</div>`;
+    } else {
+      const days = state.schedViewMode === "day" ? [anchor] : Array.from({ length: 7 }, (_, i) => { const d = new Date(mon); d.setDate(mon.getDate() + i); return d; });
+      calTitle = state.schedViewMode === "day" ? anchor.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" }) : `${fmtDateShort(days[0])} – ${fmtDateShort(days[6])}, ${days[6].getFullYear()}`;
+      const hourLabels = Array.from({ length: 24 }, (_, h) => `<div class="cal-hour-label">${h === 0 ? "12 AM" : h === 12 ? "12 PM" : h > 12 ? `${h - 12} PM` : `${h} AM`}</div>`).join("");
+      const nowHr = today.getHours() + today.getMinutes() / 60;
+      const dayCols = days.map(d => {
+        const evs = eventsForDate(d).sort((a, b) => a.sHr - b.sHr);
+        const lanes = evs.map((e, idx) => {
+          const overlaps = evs.filter(x => x.sHr < e.eHr && x.eHr > e.sHr);
+          const pos = Math.max(0, overlaps.indexOf(e));
+          const wPct = 100 / Math.max(1, overlaps.length);
+          const top = Math.max(0, e.sHr * pxPerHr);
+          const h = Math.max(22, (e.eHr - e.sHr) * pxPerHr);
+          return `<div class="cal-event ${e.r.rule_type === "once" ? "is-once" : ""} ${e.r.enabled ? "" : "is-disabled"}" style="top:${top}px;height:${h}px;left:calc(${pos * wPct}% + 2px);width:calc(${wPct}% - 4px);background:${colorForRule(e.r)};" data-edit-rule="${e.r.id}"><div style="font-weight:700;">${e.r.rule_type === "once" ? "★ " : ""}${esc(e.r.name)}</div><div style="font-size:9.5px;opacity:0.9;">${esc(e.label)}</div></div>`;
+        }).join("");
+        const nowLine = isSameDay(d, today) ? `<div class="cal-now-line" style="top:${nowHr * pxPerHr}px;"></div>` : "";
+        return `<div class="cal-day-col ${isSameDay(d, today) ? "is-today" : ""}" data-slot-date="${isoDate(d)}" data-slot-day="${(d.getDay() + 6) % 7}">${nowLine}${lanes}</div>`;
+      }).join("");
+      calHtml = `
+        <div class="calendar-header ${state.schedViewMode === "day" ? "day-mode" : ""}">
+          <div>PST</div>
+          ${days.map(d => `<div class="${isSameDay(d, today) ? "is-today" : ""}">${DAY_NAMES[(d.getDay() + 6) % 7]} ${d.getDate()}</div>`).join("")}
+        </div>
+        <div class="calendar-scroll" id="cal-scroll-area">
+          <div class="calendar-body ${state.schedViewMode === "day" ? "day-mode" : ""}">
+            <div class="cal-hours">${hourLabels}</div>
+            ${dayCols}
+          </div>
+        </div>`;
+    }
+
+    el.innerHTML = `
+      <div class="detail-header">
+        <div>
+          <button type="button" class="detail-back" id="sch-back">&larr; All Schedules</button>
+          <h2 class="detail-title">${esc(sc.name)}</h2>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn" id="sch-preview-btn">Preview at Time</button>
+          <button type="button" class="btn btn-primary" id="sch-push-btn">Push to Screen</button>
+        </div>
+      </div>
+
+      <div class="sched-layout">
+        <div>
+          <div class="toolbar" style="margin-bottom:10px;">
+            <div class="toolbar-left">
+              <button type="button" class="btn btn-dark btn-sm" id="sch-add-btn" title="Add Event">+ Add Event</button>
+              <button type="button" class="btn btn-sm" id="sch-today">Today</button>
+              <button type="button" class="btn btn-sm" id="sch-prev">&lt;</button>
+              <button type="button" class="btn btn-sm" id="sch-next">&gt;</button>
+              <strong style="margin-left:6px;font-size:14.5px;">${esc(calTitle)}</strong>
+            </div>
+            <div class="segmented">
+              ${["month", "week", "day"].map(m => `<button type="button" data-sv="${m}" class="${state.schedViewMode === m ? "active" : ""}">${m[0].toUpperCase() + m.slice(1)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="calendar-wrap">${calHtml}</div>
+        </div>
+
+        <div class="card" style="padding:14px;">
+          <h3 class="card-title" style="margin-bottom:8px;"><span>Events List (${rules.length})</span></h3>
+          <div class="muted" style="margin-bottom:10px;font-size:11.5px;">Drag to reorder priority during overlaps (top wins).</div>
+          <div id="sch-ev-list" style="max-height:420px;overflow-y:auto;">
+            ${rules.length ? rules.map((r, i) => `
+              <div class="events-sidebar-item" draggable="true" data-pri-idx="${i}" data-rid="${r.id}">
+                <span style="width:10px;height:10px;border-radius:50%;background:${colorForRule(r)};flex-shrink:0;"></span>
+                <div style="flex:1;min-width:0;cursor:pointer;" data-edit-rule="${r.id}">
+                  <div style="font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:${r.enabled ? 1 : 0.5};">${esc(r.name)}</div>
+                  <div class="muted" style="font-size:10.5px;">${r.rule_type === "once" ? `Once ${(r.start_at || "").slice(0, 10)}` : `${r.start_time}–${r.end_time}`} &middot; p${r.priority}</div>
+                </div>
+                <input type="checkbox" class="yd-check" title="Enabled" data-toggle-rule="${r.id}" ${r.enabled ? "checked" : ""} />
+              </div>`).join("") : `<div class="muted">No events scheduled yet.</div>`}
+          </div>
+
+          <div class="filler-card">
+            <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.4px;opacity:0.9;">Filler (Default) Content</div>
+            <div style="font-weight:700;font-size:13.5px;margin:4px 0 8px;">${esc(sc.default_show_name || "None (Idle)")}</div>
+            <select class="select" id="sch-filler-sel" style="width:100%;font-size:12px;padding:5px 7px;">
+              <option value="">(None / Idle)</option>
+              ${state.shows.map(sh => `<option value="${esc(sh.id)}" ${sc.default_show_id === sh.id ? "selected" : ""}>${esc(sh.name)}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const scArea = el.querySelector("#cal-scroll-area");
+    if (scArea) scArea.scrollTop = 6 * pxPerHr;
+
+    el.querySelector("#sch-back").addEventListener("click", () => navigate("schedules", { resetSchedule: true }));
+    el.querySelector("#sch-preview-btn").addEventListener("click", () => O.openPreviewModal(sid));
+    el.querySelector("#sch-push-btn").addEventListener("click", async () => { await api(`/api/screens/${encodeURIComponent(sid)}/push`, { method: "POST" }); toast(`Pushed schedule to ${sc.name}`, "ok"); await loadAll(); });
+    el.querySelector("#sch-add-btn").addEventListener("click", () => openScheduleRuleModal(null, sid));
+    el.querySelector("#sch-today").addEventListener("click", () => { state.schedAnchorDate = new Date(); renderScheduleEditor(el); });
+    el.querySelector("#sch-prev").addEventListener("click", () => {
+      const d = new Date(anchor);
+      if (state.schedViewMode === "month") d.setMonth(d.getMonth() - 1);
+      else d.setDate(d.getDate() - (state.schedViewMode === "day" ? 1 : 7));
+      state.schedAnchorDate = d; renderScheduleEditor(el);
+    });
+    el.querySelector("#sch-next").addEventListener("click", () => {
+      const d = new Date(anchor);
+      if (state.schedViewMode === "month") d.setMonth(d.getMonth() + 1);
+      else d.setDate(d.getDate() + (state.schedViewMode === "day" ? 1 : 7));
+      state.schedAnchorDate = d; renderScheduleEditor(el);
+    });
+    el.querySelectorAll("[data-sv]").forEach(b => b.addEventListener("click", () => { state.schedViewMode = b.dataset.sv; renderScheduleEditor(el); }));
+    el.querySelector("#sch-filler-sel").addEventListener("change", async (e) => {
+      try { await api(`/api/screens/${encodeURIComponent(sid)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ default_show_id: e.target.value }) }); toast("Updated Filler Content", "ok"); await loadAll(); }
+      catch (err) { toast(err.message, "err"); }
+    });
+    el.querySelectorAll("[data-edit-rule]").forEach(b => b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rule = state.schedules.find(r => r.id === Number(b.dataset.editRule));
+      if (rule) openScheduleRuleModal(rule, sid);
+    }));
+    el.querySelectorAll("[data-toggle-rule]").forEach(cb => cb.addEventListener("change", async (e) => {
+      e.stopPropagation();
+      const r = state.schedules.find(x => x.id === Number(cb.dataset.toggleRule)); if (!r) return;
+      await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...r, enabled: cb.checked }) });
+      await loadAll();
+    }));
+    // Click empty slot to create event
+    el.querySelectorAll("[data-slot-date]").forEach(col => col.addEventListener("click", (e) => {
+      if (e.target.closest("[data-edit-rule]")) return;
+      const dStr = col.dataset.slotDate, dayIdx = Number(col.dataset.slotDay);
+      let st = "09:00", en = "12:00";
+      if (col.classList.contains("cal-day-col")) {
+        const rect = col.getBoundingClientRect();
+        const hr = Math.max(0, Math.min(22, Math.floor((e.clientY - rect.top) / pxPerHr)));
+        st = `${String(hr).padStart(2, "0")}:00`;
+        en = `${String(hr + 2).padStart(2, "0")}:00`;
+      }
+      openScheduleRuleModal(null, sid, { days_of_week: [dayIdx], start_time: st, end_time: en, start_at: `${dStr}T${st}:00-08:00`, end_at: `${dStr}T${en}:00-08:00` });
+    }));
+    // Drag-to-reorder priority in Events List
+    let dragIdx = null;
+    el.querySelectorAll("[data-pri-idx]").forEach(row => {
+      row.addEventListener("dragstart", () => { dragIdx = Number(row.dataset.priIdx); });
+      row.addEventListener("dragover", (e) => e.preventDefault());
+      row.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const toIdx = Number(row.dataset.priIdx);
+        if (dragIdx === null || dragIdx === toIdx) return;
+        const [moved] = rules.splice(dragIdx, 1); rules.splice(toIdx, 0, moved);
+        dragIdx = null;
+        for (let i = 0; i < rules.length; i++) {
+          const pri = Math.max(10, 100 - i * 10);
+          if (rules[i].priority !== pri) {
+            await api(`/api/schedules/${rules[i].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...rules[i], priority: pri }) });
+          }
+        }
+        toast("Updated event priority order", "ok"); await loadAll();
+      });
+    });
+  }
+
+  function openScheduleRuleModal(rule, defaultScreenId, prefill = {}) {
+    const isEdit = Boolean(rule);
+    const todayStr = isoDate(new Date());
+    const r = rule ? JSON.parse(JSON.stringify(rule)) : {
+      screen_id: defaultScreenId, name: "", rule_type: "weekly",
+      days_of_week: prefill.days_of_week || [0, 1, 2, 3, 4],
+      start_time: prefill.start_time || "11:00", end_time: prefill.end_time || "15:00",
+      start_at: prefill.start_at || `${todayStr}T09:00:00-08:00`,
+      end_at: prefill.end_at || `${todayStr}T17:00:00-08:00`,
+      show_id: state.shows[0]?.id || "", priority: 20, enabled: true,
+    };
+
+    const draw = () => {
+      openModal({
+        title: isEdit ? `Edit Event — ${r.name}` : "New Schedule Event",
+        bodyHtml: `
+          <div class="yd-section-title">Settings</div>
+          <div class="form-grid">
+            <div class="form-field"><label>Event Name*</label><input class="input" id="sr-name" value="${esc(r.name)}" placeholder="e.g. Friday Lunch" /></div>
+            <div class="form-field"><label>Show / Layout</label><select class="select" id="sr-show">${state.shows.map(sh => `<option value="${esc(sh.id)}" ${r.show_id === sh.id ? "selected" : ""}>${esc(sh.name)}</option>`).join("")}</select></div>
+          </div>
+          <div class="yd-section-title" style="margin-top:8px;">Repeat Options</div>
+          <div class="form-grid">
+            <div class="form-field"><label>Repeat</label>
+              <select class="select" id="sr-preset">
+                <option value="once" ${r.rule_type === "once" ? "selected" : ""}>Does not repeat (One-off)</option>
+                <option value="daily">Every day (Mon–Sun)</option>
+                <option value="weekdays">Every weekday (Mon–Fri)</option>
+                <option value="weekends">Weekends (Sat–Sun)</option>
+                <option value="custom" ${r.rule_type === "weekly" ? "selected" : ""}>Weekly / Custom days</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Priority</label><input type="number" class="input" id="sr-pri" value="${r.priority || 20}" /></div>
+          </div>
+          ${r.rule_type === "weekly" ? `
+            <div class="form-field"><label>Days</label><div class="day-btn-group">${DAY_LETTERS.map((ltr, i) => `<button type="button" class="day-btn ${(r.days_of_week || []).includes(i) ? "active" : ""}" data-sr-day="${i}">${ltr}</button>`).join("")}</div></div>
+            <div class="form-grid">
+              <div class="form-field"><label>Start Time</label><input type="time" class="input" id="sr-st" value="${esc(r.start_time || "11:00")}" /></div>
+              <div class="form-field"><label>End Time</label><input type="time" class="input" id="sr-en" value="${esc(r.end_time || "15:00")}" /></div>
+            </div>
+          ` : `
+            <div class="form-grid">
+              <div class="form-field"><label>Start Date</label><input type="date" class="input" id="sr-sd" value="${esc((r.start_at || todayStr).slice(0, 10))}" /></div>
+              <div class="form-field"><label>Start Time</label><input type="time" class="input" id="sr-st" value="${esc((r.start_at || "09:00").slice(11, 16) || "09:00")}" /></div>
+              <div class="form-field"><label>End Date</label><input type="date" class="input" id="sr-ed" value="${esc((r.end_at || todayStr).slice(0, 10))}" /></div>
+              <div class="form-field"><label>End Time</label><input type="time" class="input" id="sr-en" value="${esc((r.end_at || "17:00").slice(11, 16) || "17:00")}" /></div>
+            </div>
+          `}
+          <div class="muted" style="font-size:11.5px;">Runs on the screens' local time zone (America/Los_Angeles).</div>
+        `,
+        footerHtml: `
+          ${isEdit ? `<button type="button" class="btn-link-danger" id="sr-del" style="margin-right:auto;">Delete Event</button>` : ""}
+          <button type="button" class="btn btn-gray" id="sr-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="sr-save">Save</button>
+        `,
+        onMount: (body, ft) => {
+          body.querySelector("#sr-name").addEventListener("input", (e) => { r.name = e.target.value; });
+          body.querySelector("#sr-show").addEventListener("change", (e) => { r.show_id = e.target.value; });
+          body.querySelector("#sr-pri").addEventListener("change", (e) => { r.priority = parseInt(e.target.value, 10) || 20; });
+          body.querySelector("#sr-preset").addEventListener("change", (e) => {
+            const p = e.target.value;
+            if (p === "once") r.rule_type = "once";
+            else {
+              r.rule_type = "weekly";
+              if (p === "daily") r.days_of_week = [0, 1, 2, 3, 4, 5, 6];
+              else if (p === "weekdays") r.days_of_week = [0, 1, 2, 3, 4];
+              else if (p === "weekends") r.days_of_week = [5, 6];
+            }
+            draw();
+          });
+          body.querySelectorAll("[data-sr-day]").forEach(b => b.addEventListener("click", () => {
+            const i = Number(b.dataset.srDay);
+            const s = new Set(r.days_of_week || []);
+            if (s.has(i)) s.delete(i); else s.add(i);
+            r.days_of_week = Array.from(s).sort();
+            draw();
+          }));
+          ft.querySelector("#sr-cancel").addEventListener("click", closeModal);
+          ft.querySelector("#sr-save").addEventListener("click", async () => {
+            const payload = {
+              screen_id: r.screen_id,
+              name: (body.querySelector("#sr-name").value || "").trim(),
+              rule_type: r.rule_type,
+              show_id: r.show_id,
+              priority: r.priority || 20,
+              enabled: r.enabled !== false,
+              days_of_week: r.rule_type === "weekly" ? (r.days_of_week || []) : null,
+              start_time: r.rule_type === "weekly" ? body.querySelector("#sr-st").value : null,
+              end_time: r.rule_type === "weekly" ? body.querySelector("#sr-en").value : null,
+              start_at: r.rule_type === "once" ? `${body.querySelector("#sr-sd").value}T${body.querySelector("#sr-st").value}:00-08:00` : null,
+              end_at: r.rule_type === "once" ? `${body.querySelector("#sr-ed").value}T${body.querySelector("#sr-en").value}:00-08:00` : null,
+            };
+            if (!payload.name) return toast("Event name required.", "err");
+            try {
+              if (isEdit) await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+              else await api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+              closeModal(); toast(`Saved event "${payload.name}"`, "ok"); await loadAll();
+            } catch (err) { toast(`Save failed: ${err.message}`, "err"); }
+          });
+          const db = ft.querySelector("#sr-del");
+          if (db) db.addEventListener("click", async () => {
+            if (!(await confirmModal({ title: `Delete "${r.name}"?`, message: "Remove this event from the schedule?", confirmLabel: "Delete", danger: true }))) return;
+            await api(`/api/schedules/${r.id}`, { method: "DELETE" }); closeModal(); toast("Deleted event", "ok"); await loadAll();
+          });
+        },
+      });
+    };
+    draw();
+  }
+
+  // -------------------------------------------------------------------------
+  // EMERGENCY ALERTS — 3-Tab Admin + 3-Step Broadcast Wizard
+  // -------------------------------------------------------------------------
+  const ALERT_TRANS_OPTIONS = [
+    ["none", "None (Cut)"],
+    ["fade", "Cross Fade"],
+    ["dip_to_black", "Dip to Black"],
+    ["slide_left", "Slide Left"],
+    ["slide_right", "Slide Right"],
+    ["slide_up", "Slide Up"],
+    ["zoom", "Zoom Fade"],
+  ];
+  const ALERT_TRANS_DURATIONS = [
+    [300, "0.3s"],
+    [500, "0.5s"],
+    [600, "0.6s"],
+    [800, "0.8s"],
+    [1000, "1.0s"],
+    [1500, "1.5s"],
+    [2000, "2.0s"],
+  ];
+  function fmtTrans(tType, tMs) {
+    const lbl = (ALERT_TRANS_OPTIONS.find(([v]) => v === (tType || "fade")) || ["", tType || "fade"])[1];
+    if ((tType || "fade") === "none" || !tMs) return "Cut";
+    return `${lbl} (${(Number(tMs) / 1000).toFixed(1)}s)`;
+  }
+
+  function openAlertTransitionsModal(a) {
+    let entT = a.enter_transition_type || "fade";
+    let entMs = Number(a.enter_transition_ms ?? 600);
+    let extT = a.exit_transition_type || "fade";
+    let extMs = Number(a.exit_transition_ms ?? 600);
+    openModal({
+      title: `Transition Settings — ${a.name}`,
+      size: "",
+      bodyHtml: `
+        <div class="muted" style="margin-bottom:14px;">Configure smooth transitions when this alert takes over a screen and when screens return to their scheduled playlist.</div>
+        <div class="form-field">
+          <label>Enter Alert Transition (Playlist &rarr; Alert)</label>
+          <div style="display:flex;gap:8px;">
+            <select class="select" id="at-ent-type" style="flex:1;">
+              ${ALERT_TRANS_OPTIONS.map(([v, l]) => `<option value="${v}" ${entT === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+            <select class="select" id="at-ent-ms" style="width:110px;" ${entT === "none" ? "disabled" : ""}>
+              ${ALERT_TRANS_DURATIONS.map(([v, l]) => `<option value="${v}" ${entMs === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Return to Playlist Transition (Alert &rarr; Playlist)</label>
+          <div style="display:flex;gap:8px;">
+            <select class="select" id="at-ext-type" style="flex:1;">
+              ${ALERT_TRANS_OPTIONS.map(([v, l]) => `<option value="${v}" ${extT === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+            <select class="select" id="at-ext-ms" style="width:110px;" ${extT === "none" ? "disabled" : ""}>
+              ${ALERT_TRANS_DURATIONS.map(([v, l]) => `<option value="${v}" ${extMs === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+      `,
+      footerHtml: `<button type="button" class="btn btn-gray" id="at-cancel">Cancel</button><button type="button" class="btn btn-primary" id="at-save">Save Transitions</button>`,
+      onMount: (b, ft) => {
+        const et = b.querySelector("#at-ent-type"), em = b.querySelector("#at-ent-ms");
+        const xt = b.querySelector("#at-ext-type"), xm = b.querySelector("#at-ext-ms");
+        et.addEventListener("change", () => { entT = et.value; em.disabled = entT === "none"; });
+        em.addEventListener("change", () => { entMs = Number(em.value) || 600; });
+        xt.addEventListener("change", () => { extT = xt.value; xm.disabled = extT === "none"; });
+        xm.addEventListener("change", () => { extMs = Number(xm.value) || 600; });
+        ft.querySelector("#at-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#at-save").addEventListener("click", async () => {
+          try {
+            await api(`/api/alerts/${a.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                enter_transition_type: entT,
+                enter_transition_ms: entT === "none" ? 0 : entMs,
+                exit_transition_type: extT,
+                exit_transition_ms: extT === "none" ? 0 : extMs,
+              }),
+            });
+            closeModal();
+            toast(`Saved transitions for "${a.name}"`, "ok");
+            await loadAll();
+          } catch (err) { toast(`Save failed: ${err.message}`, "err"); }
+        });
+      },
+    });
+  }
+
+  function openBroadcastWizard(preselectedAlertId = null) {
+    if (!isMIS()) return;
+    let step = preselectedAlertId ? 2 : 1;
+    let chosenAlert = state.alerts.find(a => a.id === preselectedAlertId) || state.alerts[0] || null;
+    let chosenGroupId = chosenAlert ? chosenAlert.target_group_id : null;
+    let dur = chosenAlert ? (chosenAlert.default_duration || 14400) : 14400;
+    let entT = chosenAlert ? (chosenAlert.enter_transition_type || "fade") : "fade";
+    let entMs = chosenAlert ? Number(chosenAlert.enter_transition_ms ?? 600) : 600;
+    let extT = chosenAlert ? (chosenAlert.exit_transition_type || "fade") : "fade";
+    let extMs = chosenAlert ? Number(chosenAlert.exit_transition_ms ?? 600) : 600;
+
+    const draw = () => {
+      const grp = chosenGroupId ? O.groupById(chosenGroupId) : null;
+      const targetTxt = grp ? `${grp.name} (${grp.screen_ids.length} screens)` : `Default (${chosenAlert ? (chosenAlert.target_group_id ? (O.groupById(chosenAlert.target_group_id)?.name || "Group") : `${(chosenAlert.target_screen_ids || []).length} screens`) : "—"})`;
+      let body = "";
+      if (step === 1) {
+        body = `<div class="alert-tile-grid">${state.alerts.map(a => `<div class="alert-tile ${chosenAlert && chosenAlert.id === a.id ? "selected" : ""}" data-wiz-al="${a.id}"><div style="display:flex;justify-content:space-between;"><strong>${esc(a.name)}</strong><span class="pill ${a.active ? "pill-red" : "pill-gray"}">${a.active ? "Active" : `#${a.id}`}</span></div><div class="muted">${esc(a.headline)}</div></div>`).join("")}</div>`;
+      } else if (step === 2) {
+        body = `
+          <div class="form-field"><label>Target Broadcast Group</label>
+            <div class="filter-pills">
+              <button type="button" class="filter-pill ${chosenGroupId === chosenAlert.target_group_id ? "active" : ""}" data-wiz-grp="${chosenAlert.target_group_id ?? ""}">Default Target</button>
+              ${state.groups.map(g => `<button type="button" class="filter-pill ${Number(chosenGroupId) === Number(g.id) ? "active" : ""}" data-wiz-grp="${g.id}">${esc(g.name)} (${g.screen_ids.length})</button>`).join("")}
+            </div>
+          </div>
+          <div class="form-field"><label>Auto-Expire Duration</label>
+            <select class="select" id="wiz-dur" style="max-width:220px;">
+              ${[[1800, "30 minutes"], [3600, "1 hour"], [7200, "2 hours"], [14400, "4 hours"], [28800, "8 hours"], [86400, "24 hours"]].map(([v, l]) => `<option value="${v}" ${Number(dur) === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <div class="form-field"><label>Enter Alert Transition</label>
+              <div style="display:flex;gap:6px;">
+                <select class="select" id="wiz-ent-t" style="flex:1;">${ALERT_TRANS_OPTIONS.map(([v, l]) => `<option value="${v}" ${entT === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+                <select class="select" id="wiz-ent-ms" style="width:92px;" ${entT === "none" ? "disabled" : ""}>${ALERT_TRANS_DURATIONS.map(([v, l]) => `<option value="${v}" ${entMs === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+              </div>
+            </div>
+            <div class="form-field"><label>Return to Playlist Transition</label>
+              <div style="display:flex;gap:6px;">
+                <select class="select" id="wiz-ext-t" style="flex:1;">${ALERT_TRANS_OPTIONS.map(([v, l]) => `<option value="${v}" ${extT === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+                <select class="select" id="wiz-ext-ms" style="width:92px;" ${extT === "none" ? "disabled" : ""}>${ALERT_TRANS_DURATIONS.map(([v, l]) => `<option value="${v}" ${extMs === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        body = `
+          <table class="kv-table">
+            <tr><td>Alert Type</td><td><strong>${esc(chosenAlert.name)}</strong> (ID <code>${chosenAlert.id}</code>)</td></tr>
+            <tr><td>Headline</td><td>${esc(chosenAlert.headline)}</td></tr>
+            <tr><td>Target</td><td><strong>${esc(targetTxt)}</strong></td></tr>
+            <tr><td>Target URL</td><td><code>${esc(chosenAlert.default_url)}</code></td></tr>
+            <tr><td>Duration</td><td>${Math.round(dur / 60)} minutes</td></tr>
+            <tr><td>Enter Transition</td><td>${esc(fmtTrans(entT, entMs))}</td></tr>
+            <tr><td>Return Transition</td><td>${esc(fmtTrans(extT, extMs))}</td></tr>
+          </table>`;
+      }
+      openModal({
+        title: "Broadcast Emergency Alert",
+        bodyHtml: `<div class="wizard-steps"><div class="wizard-step ${step === 1 ? "active" : "done"}">1. Alert Type</div><div class="wizard-step ${step === 2 ? "active" : step > 2 ? "done" : ""}">2. Target &amp; Transitions</div><div class="wizard-step ${step === 3 ? "active" : ""}">3. Review</div></div>${body}`,
+        footerHtml: `
+          ${step > 1 ? `<button type="button" class="btn btn-gray" id="wiz-back" style="margin-right:auto;">&larr; Back</button>` : ""}
+          <button type="button" class="btn btn-gray" id="wiz-cancel">Cancel</button>
+          ${step < 3 ? `<button type="button" class="btn btn-primary" id="wiz-next">Next &rarr;</button>` : `<button type="button" class="btn btn-danger-solid" id="wiz-go">Broadcast Now</button>`}
+        `,
+        onMount: (b, ft) => {
+          b.querySelectorAll("[data-wiz-al]").forEach(t => t.addEventListener("click", () => {
+            chosenAlert = state.alerts.find(a => a.id === Number(t.dataset.wizAl));
+            chosenGroupId = chosenAlert.target_group_id;
+            dur = chosenAlert.default_duration || 14400;
+            entT = chosenAlert.enter_transition_type || "fade";
+            entMs = Number(chosenAlert.enter_transition_ms ?? 600);
+            extT = chosenAlert.exit_transition_type || "fade";
+            extMs = Number(chosenAlert.exit_transition_ms ?? 600);
+            draw();
+          }));
+          b.querySelectorAll("[data-wiz-grp]").forEach(t => t.addEventListener("click", () => { chosenGroupId = t.dataset.wizGrp ? Number(t.dataset.wizGrp) : null; draw(); }));
+          const ds = b.querySelector("#wiz-dur"); if (ds) ds.addEventListener("change", () => { dur = Number(ds.value); });
+          const wet = b.querySelector("#wiz-ent-t"), wem = b.querySelector("#wiz-ent-ms");
+          if (wet) wet.addEventListener("change", () => { entT = wet.value; if (wem) wem.disabled = entT === "none"; });
+          if (wem) wem.addEventListener("change", () => { entMs = Number(wem.value) || 600; });
+          const wxt = b.querySelector("#wiz-ext-t"), wxm = b.querySelector("#wiz-ext-ms");
+          if (wxt) wxt.addEventListener("change", () => { extT = wxt.value; if (wxm) wxm.disabled = extT === "none"; });
+          if (wxm) wxm.addEventListener("change", () => { extMs = Number(wxm.value) || 600; });
+          ft.querySelector("#wiz-cancel").addEventListener("click", closeModal);
+          const bk = ft.querySelector("#wiz-back"); if (bk) bk.addEventListener("click", () => { step--; draw(); });
+          const nx = ft.querySelector("#wiz-next"); if (nx) nx.addEventListener("click", () => { if (!chosenAlert) return; step++; draw(); });
+          const go = ft.querySelector("#wiz-go"); if (go) go.addEventListener("click", async () => {
+            try {
+              await api(`/api/alerts/${chosenAlert.id}/trigger`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  duration: dur,
+                  group_id: chosenGroupId,
+                  enter_transition_type: entT,
+                  enter_transition_ms: entT === "none" ? 0 : entMs,
+                  exit_transition_type: extT,
+                  exit_transition_ms: extT === "none" ? 0 : extMs,
+                }),
+              });
+              closeModal(); toast(`Broadcast started: ${chosenAlert.name}`, "ok"); await loadAll();
+            } catch (err) { toast(`Broadcast failed: ${err.message}`, "err"); }
+          });
+        },
+      });
+    };
+    draw();
+  }
+
+  function openEditGroupModal(g) {
+    const memberSet = new Set(g.screen_ids || []);
+    openModal({
+      title: `Edit Broadcast Group — ${g.name}`,
+      size: "wide",
+      bodyHtml: `
+        <div class="form-field"><label>Group Name</label><input class="input" id="eg-name" value="${esc(g.name)}" /></div>
+        <div class="form-field"><label>Screens (${memberSet.size} selected)</label>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;max-height:360px;overflow-y:auto;">
+            ${state.screens.map(s => `<label class="day-check"><input type="checkbox" class="eg-cb" value="${esc(s.id)}" ${memberSet.has(s.id) ? "checked" : ""} /> ${esc(s.name)}</label>`).join("")}
+          </div>
+        </div>
+      `,
+      footerHtml: `<button class="btn btn-gray" id="eg-cancel">Cancel</button><button class="btn btn-primary" id="eg-save">Save Group</button>`,
+      onMount: (body, ft) => {
+        ft.querySelector("#eg-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#eg-save").addEventListener("click", async () => {
+          const sids = Array.from(body.querySelectorAll(".eg-cb:checked")).map(c => c.value);
+          await api(`/api/groups/${encodeURIComponent(g.key)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: body.querySelector("#eg-name").value.trim(), screen_ids: sids }) });
+          closeModal(); toast(`Saved group "${g.name}"`, "ok"); await loadAll();
+        });
+      },
+    });
+  }
+
+  function renderAlerts() {
+    const el = document.getElementById("view-alerts");
+    let bodyHtml = "";
+    if (state.alertsTab === "types") {
+      bodyHtml = `
+        <div class="toolbar">
+          <div class="toolbar-left"><span class="muted">Instant full-screen takeover alerts with Yodeck API v2 compatibility</span></div>
+          <div class="toolbar-right">
+            <button type="button" class="btn btn-primary" id="al-wiz-btn">Broadcast Emergency Alert</button>
+            <button type="button" class="btn btn-danger" id="al-clear-all">Stop All Active</button>
+          </div>
+        </div>
+        <div class="yd-table-wrap">
+          <table class="yd-table">
+            <thead><tr><th>Alert</th><th>Headline</th><th>Target</th><th>Status</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody>
+              ${state.alerts.map(a => {
+                const grp = a.target_group_id ? O.groupById(a.target_group_id) : null;
+                const tgt = grp ? `${grp.name} (${grp.screen_ids.length} screens)` : `${(a.target_screen_ids || []).length} screen(s)`;
+                const rem = a.active && a.end_time ? fmtHMS((Date.parse(a.end_time) - Date.now()) / 1000) : "";
+                return `
+                  <tr>
+                    <td><strong>${esc(a.name)}</strong><div class="muted">ID <code>${a.id}</code></div></td>
+                    <td>${esc(a.headline)}<div class="muted" style="word-break:break-all;">${esc(a.default_url)}</div><div class="muted" style="margin-top:3px;font-size:11.5px;">In: <strong>${esc(fmtTrans(a.enter_transition_type, a.enter_transition_ms))}</strong> &middot; Out: <strong>${esc(fmtTrans(a.exit_transition_type, a.exit_transition_ms))}</strong></div></td>
+                    <td>${esc(tgt)}</td>
+                    <td>${a.active ? `<span class="pill pill-red">ACTIVE${rem ? ` · ${rem}` : ""}</span>` : `<span class="pill pill-gray">Standby</span>`}</td>
+                    <td style="text-align:right;white-space:nowrap;">
+                      <button type="button" class="btn btn-sm" data-al-trans="${a.id}">Transitions</button>
+                      <button type="button" class="btn btn-sm btn-primary" data-trig-wiz="${a.id}">Broadcast...</button>
+                      ${a.active ? `<button type="button" class="btn btn-sm btn-danger" data-stop-one="${a.id}">Stop</button>` : ""}
+                    </td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (state.alertsTab === "groups") {
+      bodyHtml = `
+        <div class="yd-table-wrap">
+          <table class="yd-table">
+            <thead><tr><th>Broadcast Group</th><th>API ID</th><th>Members</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody>
+              ${state.groups.map(g => `
+                <tr>
+                  <td><strong>${esc(g.name)}</strong><div class="muted"><code>${esc(g.key)}</code></div></td>
+                  <td><code>${g.id}</code></td>
+                  <td><span class="pill pill-gray">${g.screen_ids.length} screen(s)</span></td>
+                  <td style="text-align:right;"><button type="button" class="btn btn-sm" data-edit-grp="${esc(g.key)}">Edit Members</button></td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>`;
+    } else {
+      bodyHtml = `
+        <div class="card">
+          <h3 class="card-title">Yodeck v2 Drop-In Compatibility Endpoints</h3>
+          <div class="muted" style="line-height:2;">
+            <div><code>POST /api/v2/emergency-alerts/{id}/broadcast</code> — Trigger any configured Emergency Alert by ID</div>
+            <div><code>GET /api/v2/emergency-alerts/broadcasts/</code> — List active broadcasts</div>
+            <div><code>DELETE /api/v2/emergency-alerts/broadcasts/</code> — Stop all active broadcasts</div>
+            <div><code>GET /api/v2/screens/{screen_id}</code> — Live screen status lookup</div>
+            <div><code>POST /api/v2/screens/push</code> — Instant WebSocket push to all players</div>
+          </div>
+        </div>`;
+    }
+
+    el.innerHTML = `
+      <div class="underline-tabs">
+        <button type="button" class="underline-tab ${state.alertsTab === "types" ? "active" : ""}" data-altab="types">Alert Types</button>
+        <button type="button" class="underline-tab ${state.alertsTab === "groups" ? "active" : ""}" data-altab="groups">Broadcast Groups</button>
+        <button type="button" class="underline-tab ${state.alertsTab === "api" ? "active" : ""}" data-altab="api">API v2 &amp; Integrations</button>
+      </div>
+      ${bodyHtml}
+    `;
+    el.querySelectorAll("[data-altab]").forEach(b => b.addEventListener("click", () => { state.alertsTab = b.dataset.altab; renderAlerts(); }));
+    const wb = el.querySelector("#al-wiz-btn"); if (wb) wb.addEventListener("click", () => openBroadcastWizard(null));
+    const ca = el.querySelector("#al-clear-all"); if (ca) ca.addEventListener("click", () => O.stopAllAlerts());
+    el.querySelectorAll("[data-al-trans]").forEach(b => b.addEventListener("click", () => {
+      const a = state.alerts.find(x => x.id === Number(b.dataset.alTrans)); if (a) openAlertTransitionsModal(a);
+    }));
+    el.querySelectorAll("[data-trig-wiz]").forEach(b => b.addEventListener("click", () => openBroadcastWizard(Number(b.dataset.trigWiz))));
+    el.querySelectorAll("[data-stop-one]").forEach(b => b.addEventListener("click", async () => {
+      await api(`/api/alerts/${b.dataset.stopOne}/stop`, { method: "POST" });
+      toast("Stopped alert broadcast", "ok"); await loadAll();
+    }));
+    el.querySelectorAll("[data-edit-grp]").forEach(b => b.addEventListener("click", () => {
+      const g = state.groups.find(x => x.key === b.dataset.editGrp); if (g) openEditGroupModal(g);
+    }));
+  }
+
+  O.views.renderSchedules = renderSchedules;
+  O.views.renderAlerts = renderAlerts;
+  O.openBroadcastWizard = openBroadcastWizard;
+})();

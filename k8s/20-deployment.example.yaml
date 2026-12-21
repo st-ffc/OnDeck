@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ondeck
+  namespace: ondeck
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ondeck
+  template:
+    metadata:
+      labels:
+        app: ondeck
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: ondeck
+          image: ghcr.io/your-org/ondeck:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: ONDECK_ORG_NAME
+              value: "Digital Signage"
+            - name: ONDECK_PUBLIC_URL
+              value: "https://ondeck.example.com"
+            - name: ONDECK_LISTEN_PORT
+              value: "8080"
+            - name: ONDECK_TIMEZONE
+              value: "America/Los_Angeles"
+            - name: ONDECK_DATA_DIR
+              value: "/data"
+            - name: ONDECK_MEDIA_DIR
+              value: "/data/media"
+            - name: ONDECK_THUMBS_DIR
+              value: "/data/thumbs"
+            - name: ONDECK_DB_PATH
+              value: "/data/ondeck.db"
+            - name: ONDECK_REQUIRE_API_TOKEN
+              value: "true"
+            - name: ONDECK_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ondeck-secrets
+                  key: api-token
+                  optional: false
+            - name: ONDECK_AUTH_ENABLED
+              value: "false"
+            - name: ONDECK_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ondeck-secrets
+                  key: session-secret
+                  optional: false
+            # Optional AD LDAPS & fleet jump-host settings:
+            # - name: AD_DOMAIN
+            #   value: "ad.example.com"
+            # - name: AD_SERVERS
+            #   value: "dc1.ad.example.com,dc2.ad.example.com"
+            # - name: AD_BASE_DN
+            #   value: "DC=ad,DC=example,DC=com"
+            # - name: AD_CA_FILE
+            #   value: "/etc/ondeck/ad-ca.pem"
+            # - name: ONDECK_JUMP_HOST
+            #   value: "ops@jumphost.example.com"
+            # - name: ONDECK_ADMIN_SSH_PUBKEY
+            #   value: "ssh-ed25519 AAAA... admin@example.com"
+            # - name: ONDECK_DEFAULT_WIFI_SSID
+            #   value: "SignageWiFi"
+            - name: ONDECK_WIFI_PSK
+              valueFrom:
+                secretKeyRef:
+                  name: ondeck-secrets
+                  key: wifi-psk
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ondeck-data-pvc
