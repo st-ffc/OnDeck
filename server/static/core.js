@@ -69,6 +69,10 @@
     layoutSearch: "",
     layoutFilter: "all",
     layoutViewMode: "grid",
+    layoutTab: "mine", // mine | templates
+    templateSearch: "",
+    templateCategory: "All",
+    templateOrientation: "all",
     layoutSelected: new Set(),
     editingShowId: null,
     showDraft: null,
@@ -80,9 +84,11 @@
     selectedRegionIdx: 0,
     // Schedules
     scheduleScreenId: null,
+    scheduleNamedId: null,
     schedSearch: "",
     schedViewMode: "week", // month | week | day
     schedAnchorDate: new Date(),
+    namedSchedules: [],
     // Alerts
     alertsTab: "types",
     alertsSearch: "",
@@ -102,6 +108,8 @@
     groups: [],
     playlists: [],
     shows: [],
+    layoutTemplates: [],
+    layoutTemplateCategories: [],
     media: [],
     schedules: [],
     alerts: [],
@@ -306,6 +314,8 @@
 
   function contentMeta(id) {
     if (!id) return null;
+    const ns = (state.namedSchedules || []).find(s => s.id === id);
+    if (ns) return { id: ns.id, name: ns.name, kind: "schedule", kindLabel: "Schedule" };
     const sh = (state.shows || []).find(s => s.id === id);
     if (sh) return { id: sh.id, name: sh.name, kind: "layout", kindLabel: "Layout" };
     const pl = (state.playlists || []).find(p => p.id === id);
@@ -323,16 +333,21 @@
     const allowEmpty = Boolean(opts.allowEmpty);
     const emptyLabel = opts.emptyLabel || "(None / Idle)";
     const filterType = opts.filterType || "all";
+    const includeSchedules = Boolean(opts.includeSchedules);
     const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""));
     const optHtml = (id, name) => `<option value="${esc(id)}" ${selectedId === id ? "selected" : ""}>${esc(name)}</option>`;
     const mType = (m) => String(m.type || m.media_type || "").toLowerCase();
-    const groups = [
+    const groups = [];
+    if (includeSchedules) {
+      groups.push(["schedule", "Schedules", (state.namedSchedules || []).slice().sort(byName)]);
+    }
+    groups.push(
       ["layout", "Layouts", (state.shows || []).slice().sort(byName)],
       ["playlist", "Playlists", (state.playlists || []).slice().sort(byName)],
       ["image", "Images", (state.media || []).filter(m => mType(m) === "image").sort(byName)],
       ["video", "Videos", (state.media || []).filter(m => mType(m) === "video").sort(byName)],
       ["url", "Web Pages", (state.media || []).filter(m => mType(m) === "url").sort(byName)],
-    ];
+    );
     let html = allowEmpty ? `<option value="" ${!selectedId ? "selected" : ""}>${esc(emptyLabel)}</option>` : "";
     if (filterType !== "all") {
       const g = groups.find(([k]) => k === filterType);
@@ -345,6 +360,241 @@
       html += `<optgroup label="${esc(label)}">${list.map(item => optHtml(item.id, item.name)).join("")}</optgroup>`;
     }
     return html;
+  }
+
+  // Reusable searchable filter-as-you-type content picker combobox
+  const _CPICK_BADGES = {
+    schedule: { lbl: "Schedule", cls: "pill-blue" },
+    layout: { lbl: "Layout", cls: "pill-orange" },
+    playlist: { lbl: "Playlist", cls: "pill-green" },
+    image: { lbl: "Image", cls: "pill-gray" },
+    video: { lbl: "Video", cls: "pill-gray" },
+    url: { lbl: "Web", cls: "pill-blue" },
+  };
+
+  function mountContentPicker(hostEl, opts = {}) {
+    if (!hostEl) return null;
+    const allowEmpty = opts.allowEmpty !== false;
+    const emptyLabel = opts.emptyLabel || "(None / Idle)";
+    const includeSchedules = Boolean(opts.includeSchedules);
+    const placeholder = opts.placeholder || "Type to filter content...";
+    const onChange = typeof opts.onChange === "function" ? opts.onChange : () => {};
+
+    let value = opts.value || "";
+    let isOpen = false;
+    let query = "";
+    let typeFilter = "all";
+    let focusIdx = -1;
+
+    const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""));
+    const mType = (m) => String(m.type || m.media_type || "").toLowerCase();
+
+    function allGroups() {
+      const out = [];
+      if (includeSchedules) {
+        out.push({ key: "schedule", label: "Schedules", items: (state.namedSchedules || []).slice().sort(byName) });
+      }
+      out.push(
+        { key: "layout", label: "Layouts", items: (state.shows || []).slice().sort(byName) },
+        { key: "playlist", label: "Playlists", items: (state.playlists || []).slice().sort(byName) },
+        { key: "image", label: "Images", items: (state.media || []).filter(m => mType(m) === "image").sort(byName) },
+        { key: "video", label: "Videos", items: (state.media || []).filter(m => mType(m) === "video").sort(byName) },
+        { key: "url", label: "Web Pages", items: (state.media || []).filter(m => mType(m) === "url").sort(byName) },
+      );
+      return out;
+    }
+
+    function filteredFlat() {
+      const q = query.trim().toLowerCase();
+      const groups = allGroups();
+      const flat = [];
+      if (allowEmpty && typeFilter === "all" && (!q || emptyLabel.toLowerCase().includes(q) || "none".includes(q) || "idle".includes(q))) {
+        flat.push({ id: "", name: emptyLabel, kind: "", groupLabel: "" });
+      }
+      for (const g of groups) {
+        if (typeFilter !== "all" && g.key !== typeFilter) continue;
+        for (const it of g.items) {
+          if (q && !(`${it.name} ${g.label} ${it.id}`.toLowerCase().includes(q))) continue;
+          flat.push({ id: it.id, name: it.name, kind: g.key, groupLabel: g.label });
+        }
+      }
+      return flat;
+    }
+
+    function renderTrigger() {
+      const meta = value ? contentMeta(value) : null;
+      const badge = meta && _CPICK_BADGES[meta.kind];
+      const trigText = meta
+        ? `<span class="pill ${badge ? badge.cls : "pill-gray"} cpick-pill">${esc(meta.kindLabel)}</span><span class="cpick-val-text">${esc(meta.name)}</span>`
+        : `<span class="cpick-placeholder">${esc(value ? value : emptyLabel)}</span>`;
+      const clearBtn = (allowEmpty && value)
+        ? `<span class="cpick-clear" role="button" tabindex="0" title="Clear selection" data-cpick-clear>&times;</span>`
+        : "";
+      return `
+        <button type="button" class="cpick-trigger ${isOpen ? "open" : ""}" data-cpick-trig>
+          <span class="cpick-trigger-left">${trigText}</span>
+          <span class="cpick-trigger-right">${clearBtn}<span class="cpick-chev">&#9662;</span></span>
+        </button>`;
+    }
+
+    function renderListHtml(flat) {
+      if (!flat.length) {
+        return `<div class="cpick-empty">No matches for "${esc(query)}"</div>`;
+      }
+      let html = "";
+      let lastGrp = null;
+      flat.forEach((it, idx) => {
+        if (it.groupLabel && it.groupLabel !== lastGrp) {
+          html += `<div class="cpick-group-hdr">${esc(it.groupLabel)}</div>`;
+          lastGrp = it.groupLabel;
+        }
+        const badge = it.kind && _CPICK_BADGES[it.kind];
+        const isSel = it.id === value;
+        const isFoc = idx === focusIdx;
+        html += `<button type="button" class="cpick-item ${isSel ? "selected" : ""} ${isFoc ? "focused" : ""}" data-cpick-idx="${idx}" data-cpick-id="${esc(it.id)}">
+          <span class="cpick-item-name">${esc(it.name)}</span>
+          ${badge ? `<span class="pill ${badge.cls} cpick-pill">${esc(badge.lbl)}</span>` : ""}
+        </button>`;
+      });
+      return html;
+    }
+
+    function render() {
+      const groups = allGroups();
+      const totalCount = groups.reduce((acc, g) => acc + g.items.length, 0);
+      const flat = filteredFlat();
+      if (focusIdx >= flat.length) focusIdx = flat.length - 1;
+      hostEl.innerHTML = `
+        <div class="cpick">
+          ${renderTrigger()}
+          ${isOpen ? `
+            <div class="cpick-menu">
+              <div class="cpick-search-wrap">
+                <input type="text" class="input cpick-search" value="${esc(query)}" placeholder="${esc(placeholder)}" autocomplete="off" />
+              </div>
+              <div class="cpick-chips">
+                <button type="button" class="cpick-chip ${typeFilter === "all" ? "active" : ""}" data-cpick-type="all">All (${totalCount})</button>
+                ${groups.filter(g => g.items.length > 0).map(g =>
+                  `<button type="button" class="cpick-chip ${typeFilter === g.key ? "active" : ""}" data-cpick-type="${g.key}">${esc(g.label)} (${g.items.length})</button>`
+                ).join("")}
+              </div>
+              <div class="cpick-list">${renderListHtml(flat)}</div>
+            </div>
+          ` : ""}
+        </div>`;
+
+      const trig = hostEl.querySelector("[data-cpick-trig]");
+      const clr = hostEl.querySelector("[data-cpick-clear]");
+      if (clr) {
+        clr.addEventListener("click", (e) => {
+          e.stopPropagation();
+          value = "";
+          isOpen = false;
+          onChange("");
+          render();
+        });
+      }
+      if (trig) {
+        trig.addEventListener("click", (e) => {
+          if (e.target.closest("[data-cpick-clear]")) return;
+          e.stopPropagation();
+          isOpen = !isOpen;
+          if (isOpen) { query = ""; focusIdx = -1; }
+          render();
+          if (isOpen) {
+            const inp = hostEl.querySelector(".cpick-search");
+            if (inp) inp.focus();
+          }
+        });
+      }
+      if (!isOpen) return;
+
+      const inp = hostEl.querySelector(".cpick-search");
+      const listEl = hostEl.querySelector(".cpick-list");
+      const refreshList = () => {
+        const curFlat = filteredFlat();
+        if (focusIdx >= curFlat.length) focusIdx = curFlat.length - 1;
+        listEl.innerHTML = renderListHtml(curFlat);
+        bindListItems(listEl);
+        const fEl = listEl.querySelector(".cpick-item.focused");
+        if (fEl) fEl.scrollIntoView({ block: "nearest" });
+      };
+      const bindListItems = (container) => {
+        container.querySelectorAll("[data-cpick-id]").forEach(btn => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            value = btn.dataset.cpickId;
+            isOpen = false;
+            onChange(value);
+            render();
+          });
+        });
+      };
+      bindListItems(listEl);
+
+      hostEl.querySelectorAll("[data-cpick-type]").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          typeFilter = btn.dataset.cpickType;
+          focusIdx = 0;
+          hostEl.querySelectorAll("[data-cpick-type]").forEach(b => b.classList.toggle("active", b === btn));
+          refreshList();
+          if (inp) inp.focus();
+        });
+      });
+
+      if (inp) {
+        inp.addEventListener("input", () => {
+          query = inp.value;
+          focusIdx = 0;
+          refreshList();
+        });
+        inp.addEventListener("keydown", (e) => {
+          const curFlat = filteredFlat();
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            focusIdx = Math.min(curFlat.length - 1, focusIdx + 1);
+            refreshList();
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            focusIdx = Math.max(0, focusIdx - 1);
+            refreshList();
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (focusIdx >= 0 && curFlat[focusIdx]) {
+              value = curFlat[focusIdx].id;
+              isOpen = false;
+              onChange(value);
+              render();
+            }
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            isOpen = false;
+            render();
+          }
+        });
+      }
+    }
+
+    const onDocClick = (e) => {
+      if (!isOpen) return;
+      if (!document.body.contains(hostEl)) {
+        document.removeEventListener("click", onDocClick);
+        return;
+      }
+      if (!hostEl.contains(e.target)) {
+        isOpen = false;
+        render();
+      }
+    };
+    document.addEventListener("click", onDocClick);
+
+    render();
+    return {
+      getValue: () => value,
+      setValue: (v) => { value = v || ""; render(); },
+      destroy: () => document.removeEventListener("click", onDocClick),
+    };
   }
 
   function groupById(id) { return state.groups.find(g => Number(g.id) === Number(id)) || null; }
@@ -549,7 +799,7 @@
 
   async function loadAll() {
     const myGen = ++_loadGen;
-    const [health, screens, groups, playlists, shows, media, schedules, alerts, activities] = await Promise.all([
+    const [health, screens, groups, playlists, shows, media, schedules, alerts, activities, tplData, namedSchedules] = await Promise.all([
       api("/api/health"),
       api("/api/screens"),
       api("/api/groups"),
@@ -559,9 +809,16 @@
       api("/api/schedules"),
       api("/api/alerts"),
       api("/api/activities?limit=200"),
+      api("/api/layout-templates").catch(() => ({ categories: [], templates: [] })),
+      api("/api/named-schedules").catch(() => []),
     ]);
     if (myGen !== _loadGen) return;
-    Object.assign(state, { health, screens, groups, playlists, shows, media, schedules, alerts, activities });
+    Object.assign(state, {
+      health, screens, groups, playlists, shows, media, schedules, alerts, activities,
+      layoutTemplates: (tplData && Array.isArray(tplData.templates)) ? tplData.templates : [],
+      layoutTemplateCategories: (tplData && Array.isArray(tplData.categories)) ? tplData.categories : [],
+      namedSchedules: Array.isArray(namedSchedules) ? namedSchedules : [],
+    });
     if (isMIS() && !state.provisionDefaults) {
       api("/api/provision/defaults").then(d => { state.provisionDefaults = d; }).catch(() => {});
     }
@@ -703,10 +960,15 @@
       state.showDraft = null;
     }
 
-    if (opts.scheduleScreenId !== undefined) {
+    if (opts.scheduleNamedId !== undefined) {
+      state.scheduleNamedId = opts.scheduleNamedId;
+      if (opts.scheduleNamedId) state.scheduleScreenId = null;
+    } else if (opts.scheduleScreenId !== undefined) {
       state.scheduleScreenId = opts.scheduleScreenId;
+      if (opts.scheduleScreenId) state.scheduleNamedId = null;
     } else if (view === "schedules" && opts.resetSchedule) {
       state.scheduleScreenId = null;
+      state.scheduleNamedId = null;
     }
 
     document.getElementById("page-title").textContent = PAGE_TITLES[view] || view;
@@ -886,6 +1148,7 @@
     isMIS,
     contentMeta,
     contentSelectOptionsHtml,
+    mountContentPicker,
     groupById,
     groupByKey,
     screensInActiveGroup,
@@ -1003,6 +1266,7 @@
       !state.editingPlaylistId &&
       !state.editingShowId &&
       !state.scheduleScreenId &&
+      !state.scheduleNamedId &&
       !isTyping &&
       !hasOpenMenu &&
       document.getElementById("modal-backdrop").classList.contains("hidden")

@@ -235,7 +235,7 @@
         <p class="muted" style="margin-top:0;">Enable <strong>Set Value</strong> for each setting you want to apply to all selected screens.</p>
         <div class="yd-form-row">
           <div class="yd-form-label"><label class="toggle-switch"><input type="checkbox" id="be-en-show" /><span class="toggle-track"></span><span>Content</span></label></div>
-          <select class="select" id="be-show" disabled>${O.contentSelectOptionsHtml("", { allowEmpty: true })}</select>
+          <select class="select" id="be-show" disabled>${O.contentSelectOptionsHtml("", { allowEmpty: true, includeSchedules: true })}</select>
         </div>
         <div class="yd-form-row">
           <div class="yd-form-label"><label class="toggle-switch"><input type="checkbox" id="be-en-rot" /><span class="toggle-track"></span><span>Orientation</span></label></div>
@@ -885,7 +885,7 @@
           </div>
         </div>
         <div class="yd-form-row">
-          <div class="yd-form-label">Monitor Power (CEC)</div>
+          <div class="yd-form-label">Monitor Power (HDMI / CEC)</div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             ${dpBadge}
             <button type="button" class="btn btn-sm" id="sd-disp-on" ${hasIp ? "" : "disabled"}>Turn screen On</button>
@@ -1068,10 +1068,8 @@
               </div>` : ""}
             <div class="form-field" style="margin-bottom:0;">
               <label>Screen Content (Default)</label>
-              <div style="display:flex;gap:8px;">
-                <select class="select" id="sd-show" style="flex:1;">
-                  ${O.contentSelectOptionsHtml(draft.default_show_id, { allowEmpty: true })}
-                </select>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <div id="sd-show-picker" style="flex:1;min-width:0;"></div>
                 <button type="button" class="btn btn-sm" id="sd-preview-btn">Preview</button>
               </div>
             </div>
@@ -1133,7 +1131,14 @@
     const markDirty = () => { state.screenDirty = true; };
     const nameEl = el.querySelector("#sd-name"); if (nameEl) nameEl.addEventListener("input", () => { draft.name = nameEl.value; markDirty(); });
     const descEl = el.querySelector("#sd-desc"); if (descEl) descEl.addEventListener("input", () => { draft.description = descEl.value; markDirty(); });
-    el.querySelector("#sd-show").addEventListener("change", (e) => { draft.default_show_id = e.target.value; markDirty(); });
+    O.mountContentPicker(el.querySelector("#sd-show-picker"), {
+      value: draft.default_show_id || "",
+      allowEmpty: true,
+      emptyLabel: "(None / Idle)",
+      includeSchedules: true,
+      placeholder: "Search schedules, layouts, playlists, media...",
+      onChange: (val) => { draft.default_show_id = val; markDirty(); },
+    });
     el.querySelector("#sd-preview-btn").addEventListener("click", () => O.openPreviewModal(sc.id));
     const rpBtn = el.querySelector("#sd-reprov-btn"); if (rpBtn) rpBtn.addEventListener("click", () => openProvisionModal(sc.id));
     const smBtn = el.querySelector("#sd-switch-modal-btn"); if (smBtn) smBtn.addEventListener("click", () => openPlayerControlModal(sc.id));
@@ -1170,7 +1175,12 @@
       if (box) box.classList.toggle("portrait", draft.orientation === "portrait" || draft.rotation === "left" || draft.rotation === "right");
     };
     const rot1 = el.querySelector("#sd-rot"); if (rot1) rot1.addEventListener("change", (e) => { draft.rotation = e.target.value; draft.orientation = (draft.rotation === "left" || draft.rotation === "right") ? "portrait" : "landscape"; draft._rotTouched = true; syncPreviewOrientation(); markDirty(); });
-    const osBtn = el.querySelector("#sd-open-sched"); if (osBtn) osBtn.addEventListener("click", () => navigate("schedules", { scheduleScreenId: sc.id }));
+    const osBtn = el.querySelector("#sd-open-sched");
+    if (osBtn) osBtn.addEventListener("click", () => {
+      const isNamed = (state.namedSchedules || []).some(ns => ns.id === draft.default_show_id);
+      if (isNamed) navigate("schedules", { scheduleNamedId: draft.default_show_id });
+      else navigate("schedules", { scheduleScreenId: sc.id });
+    });
 
     // Network tab (DHCP-only!)
     const wEn = el.querySelector("#sd-wifi-en");

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ondeck-wifi-watchdog — Self-healing Wi-Fi watchdog for Raspberry Pi kiosks
+#
+# Safety guarantees:
+#   - No-op on Ethernet-only or wired devices (never touches eth0).
+#   - Never reboots the device (local cached playback stays uninterrupted).
+#   - Enforces Wi-Fi power_save off.
+#   - Escalates cleanly: log -> soft reassociate -> interface bounce + DHCP.
+# ==============================================================================
+set -u
+
+STATE_FILE="/run/ondeck-wifi-fail-count"
+
+# Skip if wlan0 doesn't exist
+if [[ ! -d /sys/class/net/wlan0 ]]; then
+  exit 0
+fi
+
+# Skip if eth0 has link carrier and an IPv4 address (wired device)
+ETH_CARRIER="$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)"
+ETH_IP="$(ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | head -n1 || true)"
+if [[ "$ETH_CARRIER" = "1" && -n "$ETH_IP" ]]; then
+  exit 0
+fi
+
+# Keep Wi-Fi power saving disabled
+if command -v iw >/dev/null 2>&1; then
+  iw dev wlan0 set power_save off 2>/dev/null || true
+fi
+
+# Detect default gateway on wlan0
+GW="$(ip route show default dev wlan0 2>/dev/null | awk '{print $3; exit}' || true)"
+
+if [[ -n "$GW" ]] && ping -I wlan0 -c 3 -W 2 "$GW" >/dev/null 2>&1; then
+  echo 0 > "$STATE_FILE"
+  exit 0
+fi
+
+FAILS=0
+if [[ -f "$STATE_FILE" ]]; then
+  FAILS="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
+fi
+case "$FAILS" in
+  ''|*[!0-9]*) FAILS=0 ;;
+esac
+FAILS=$((FAILS + 1))
+echo "$FAILS" > "$STATE_FILE"
+
+# Detect if NetworkManager actively manages wlan0
+NM_MANAGED=0
+if systemctl is-active --quiet NetworkManager 2>/dev/null && command -v nmcli >/dev/null 2>&1; then
+  if nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -Eq '^wlan0:(connected|connecting|disconnected)'; then
+    NM_MANAGED=1
+  fi
+fi
+
+soft_reassociate() {
+  if [[ "$NM_MANAGED" -eq 1 ]]; then
+    logger -t ondeck-wifi-watchdog "wlan0 unreachable (fail=${FAILS}, gw=${GW:-none}): nmcli device connect wlan0"
+    nmcli device connect wlan0 >/dev/null 2>&1 || true
+  elif command -v wpa_cli >/dev/null 2>&1; then
+    logger -t ondeck-wifi-watchdog "wlan0 unreachable (fail=${FAILS}, gw=${GW:-none}): wpa_cli reassociate"
+    wpa_cli -i wlan0 reassociate >/dev/null 2>&1 || true
+  fi
+}
+
+hard_bounce() {
+  if [[ "$NM_MANAGED" -eq 1 ]]; then
+    logger -t ondeck-wifi-watchdog "wlan0 unreachable (fail=${FAILS}, gw=${GW:-none}): bouncing Wi-Fi radio via NetworkManager"
+    nmcli radio wifi off >/dev/null 2>&1 || true
+    sleep 2
+    nmcli radio wifi on >/dev/null 2>&1 || true
+    sleep 2
+    nmcli device connect wlan0 >/dev/null 2>&1 || true
+  else
+    logger -t ondeck-wifi-watchdog "wlan0 unreachable (fail=${FAILS}, gw=${GW:-none}): bouncing wlan0 + DHCP renew"
+    ip link set wlan0 down >/dev/null 2>&1 || true
+    sleep 2
+    ip link set wlan0 up >/dev/null 2>&1 || true
+    sleep 2
+    command -v wpa_cli >/dev/null 2>&1 && wpa_cli -i wlan0 reconfigure >/dev/null 2>&1 || true
+    if command -v dhcpcd >/dev/null 2>&1 && systemctl is-active --quiet dhcpcd 2>/dev/null; then
+      dhcpcd -n wlan0 >/dev/null 2>&1 || systemctl restart dhcpcd >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+if [[ "$FAILS" -eq 1 ]]; then
+  logger -t ondeck-wifi-watchdog "wlan0 gateway ping failed (fail=1, gw=${GW:-none}); monitoring."
+elif [[ "$FAILS" -eq 2 ]]; then
+  soft_reassociate
+elif [[ "$FAILS" -eq 4 ]]; then
+  hard_bounce
+elif [[ "$FAILS" -ge 6 && $((FAILS % 3)) -eq 0 ]]; then
+  hard_bounce
+fi
+
+exit 0

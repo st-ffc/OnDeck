@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.3.1"
+AGENT_VERSION = "1.3.2"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 logging.basicConfig(
@@ -1143,8 +1143,125 @@ class AgentState(object):
             urllib.parse.quote(str(self.cfg["screen_id"])),
         )
         req = urllib.request.Request(url, headers=_auth_headers(self.cfg))
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        last_exc = None
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(2.0)
+        raise last_exc
+
+    def _download_asset_resumable(self, dl_url, dest, expected_sha=None, expected_bytes=None, max_attempts=4):
+        """Download asset with HTTP Range resume and exponential backoff retries.
+
+        Preserves the .tmp partial file across transient network failures so lossy
+        Wi-Fi links can finish caching large videos incrementally.
+        """
+        tmp = dest + ".tmp"
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        # Drop stale (>6h) or oversized temp files before resuming
+        if os.path.exists(tmp):
+            try:
+                st_tmp = os.stat(tmp)
+                age = time.time() - st_tmp.st_mtime
+                if age > 6 * 3600 or (expected_bytes and st_tmp.st_size > int(expected_bytes)):
+                    os.unlink(tmp)
+            except Exception:
+                pass
+
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
+            existing = 0
+            if os.path.exists(tmp):
+                try:
+                    existing = os.path.getsize(tmp)
+                except Exception:
+                    existing = 0
+
+            headers = dict(_auth_headers(self.cfg))
+            if existing > 0:
+                headers["Range"] = "bytes=%d-" % existing
+                log.info("Resuming asset %s from byte %d (attempt %d/%d)", dl_url, existing, attempt, max_attempts)
+            else:
+                log.info("Downloading asset %s -> %s (attempt %d/%d)", dl_url, dest, attempt, max_attempts)
+
+            got_416 = False
+            try:
+                dl_req = urllib.request.Request(dl_url, headers=headers)
+                with urllib.request.urlopen(dl_req, timeout=45) as dr:
+                    status = getattr(dr, "status", None)
+                    if status is None:
+                        status = dr.getcode()
+                    mode = "ab" if (status == 206 and existing > 0) else "wb"
+                    cl_hdr = dr.headers.get("Content-Length") if hasattr(dr, "headers") else None
+                    expected_chunk_len = None
+                    if cl_hdr is not None:
+                        try:
+                            expected_chunk_len = int(cl_hdr)
+                        except (TypeError, ValueError):
+                            expected_chunk_len = None
+                    got_bytes = 0
+                    with open(tmp, mode) as out:
+                        while True:
+                            chunk = dr.read(64 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            got_bytes += len(chunk)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    if expected_chunk_len is not None and got_bytes < expected_chunk_len:
+                        raise IOError(
+                            "Incomplete read (%d/%d bytes)" % (got_bytes, expected_chunk_len)
+                        )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0:
+                    got_416 = True
+                else:
+                    last_err = exc
+                    if attempt < max_attempts:
+                        time.sleep(min(15.0, (2 ** attempt) + random.uniform(0.0, 1.5)))
+                        continue
+                    raise
+            except Exception as exc:
+                # Keep .tmp intact so the next attempt / sync cycle resumes from last flushed byte
+                last_err = exc
+                if attempt < max_attempts:
+                    delay = min(15.0, (2 ** attempt) + random.uniform(0.0, 1.5))
+                    log.warning("Transient download error for %s (keeping partial): %s (retry in %.1fs)", dest, exc, delay)
+                    time.sleep(delay)
+                    continue
+                raise
+
+            # Verify full-file SHA-256 (streaming in 256 KB blocks)
+            actual = sha256_file(tmp)
+            if expected_sha and actual != expected_sha:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+                last_err = ValueError("SHA-256 mismatch for %s" % os.path.basename(dest))
+                if got_416:
+                    log.warning("416 partial file failed SHA-256 for %s; restarting from byte 0", dest)
+                else:
+                    log.warning("SHA-256 mismatch for %s; restarting from byte 0", dest)
+                if attempt < max_attempts:
+                    time.sleep(min(10.0, 1.5 * attempt))
+                    continue
+                raise last_err
+
+            os.replace(tmp, dest)
+            st = os.stat(dest)
+            self._hash_memo[dest] = ((st.st_size, st.st_mtime_ns), actual)
+            return actual
+
+        if last_err:
+            raise last_err
 
     def _has_missing_assets(self, raw):
         for asset in raw.get("assets") or []:
@@ -1281,35 +1398,16 @@ class AgentState(object):
                             continue
                     except Exception:
                         pass
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
                 dl_url = self.cfg["server_url"] + asset["url"]
-                tmp = dest + ".tmp"
-                log.info("Downloading asset %s -> %s", dl_url, dest)
-                h = hashlib.sha256()
                 try:
-                    dl_req = urllib.request.Request(dl_url, headers=_auth_headers(self.cfg))
-                    with urllib.request.urlopen(dl_req, timeout=120) as dr, open(tmp, "wb") as out:
-                        while True:
-                            chunk = dr.read(256 * 1024)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            h.update(chunk)
-                        out.flush()
-                        os.fsync(out.fileno())
-                    actual = h.hexdigest()
-                    if expected_sha and actual != expected_sha:
-                        raise ValueError("SHA-256 mismatch for %s" % rel)
-                    os.replace(tmp, dest)
-                    st = os.stat(dest)
-                    self._hash_memo[dest] = ((st.st_size, st.st_mtime_ns), actual)
+                    self._download_asset_resumable(
+                        dl_url,
+                        dest,
+                        expected_sha=expected_sha,
+                        expected_bytes=asset.get("bytes"),
+                    )
                 except Exception as exc:
-                    log.warning("Asset sync failed for %s: %s", rel, exc)
-                    try:
-                        if os.path.exists(tmp):
-                            os.unlink(tmp)
-                    except Exception:
-                        pass
+                    log.warning("Asset sync failed for %s (partial preserved if network error): %s", rel, exc)
 
             # If a newer manifest (e.g. emergency alert) arrived mid-download, re-fetch before publishing
             with self.lock:

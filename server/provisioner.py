@@ -573,6 +573,11 @@ mkdir -p /usr/local/bin /opt/ondeck-agent /etc/ondeck-agent /var/lib/ondeck/cach
 install -D -m 0755 "$PAYLOAD_DIR/agent.py" /opt/ondeck-agent/agent.py
 install -D -m 0755 "$PAYLOAD_DIR/ondeck-switch" /usr/local/bin/ondeck-switch
 install -D -m 0644 "$PAYLOAD_DIR/ondeck-agent.service" /etc/systemd/system/ondeck-agent.service
+if [ -f "$PAYLOAD_DIR/ondeck-wifi-watchdog" ]; then
+  install -D -m 0755 "$PAYLOAD_DIR/ondeck-wifi-watchdog" /usr/local/bin/ondeck-wifi-watchdog
+  install -D -m 0644 "$PAYLOAD_DIR/ondeck-wifi-watchdog.service" /etc/systemd/system/ondeck-wifi-watchdog.service
+  install -D -m 0644 "$PAYLOAD_DIR/ondeck-wifi-watchdog.timer" /etc/systemd/system/ondeck-wifi-watchdog.timer
+fi
 
 python3 - "$CHROMIUM_BIN" {shlex.quote(_b64_text(json.dumps(agent_cfg)))} << 'PYEOF'
 import base64, json, os, sys
@@ -594,6 +599,9 @@ tty_status "Starting OnDeck kiosk player..."
 systemctl daemon-reload
 systemctl enable ondeck-agent.service
 systemctl start ondeck-agent.service
+if [ -f /etc/systemd/system/ondeck-wifi-watchdog.timer ]; then
+  systemctl enable --now ondeck-wifi-watchdog.timer >/dev/null 2>&1 || true
+fi
 
 touch "$MARKER"
 systemctl disable ondeck-firstboot.service >/dev/null 2>&1 || true
@@ -747,5 +755,8 @@ def build_windows_bundle_zip(cfg: Dict[str, Any]) -> bytes:
         zf.writestr("payload/bootfs/ondeck/agent.py", _to_lf_bytes((config.PLAYER_DIR / "agent.py").read_text("utf-8")))
         zf.writestr("payload/bootfs/ondeck/ondeck-switch", _to_lf_bytes((config.PLAYER_DIR / "ondeck-switch").read_text("utf-8")))
         zf.writestr("payload/bootfs/ondeck/ondeck-agent.service", _to_lf_bytes((config.PLAYER_DIR / "ondeck-agent.service").read_text("utf-8")))
+        zf.writestr("payload/bootfs/ondeck/ondeck-wifi-watchdog", _to_lf_bytes((config.PLAYER_DIR / "ondeck-wifi-watchdog").read_text("utf-8")))
+        zf.writestr("payload/bootfs/ondeck/ondeck-wifi-watchdog.service", _to_lf_bytes((config.PLAYER_DIR / "ondeck-wifi-watchdog.service").read_text("utf-8")))
+        zf.writestr("payload/bootfs/ondeck/ondeck-wifi-watchdog.timer", _to_lf_bytes((config.PLAYER_DIR / "ondeck-wifi-watchdog.timer").read_text("utf-8")))
 
     return buf.getvalue()

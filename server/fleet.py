@@ -340,28 +340,85 @@ disp_mode = ""
 disp_rot = "normal"
 disp_rot_detected = False
 xrandr_modes = []
+wl_power = None
+wl_found_output = False
 try:
-    xr = subprocess.check_output(["xrandr", "--current"], env=dict(os.environ, DISPLAY=":0"), stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
-    in_conn = False
-    for line in xr.splitlines():
-        if " connected" in line:
-            disp_out = line.split()[0]
-            in_conn = True
-            disp_rot_detected = True
-            m_mode = re.search(r"(\d{3,4}x\d{3,4})\+\d+\+\d+\s*(?:\(([a-z\s]+)\))?", line)
-            if m_mode:
-                disp_mode = m_mode.group(1)
-            m_rot = re.search(r"\b(left|right|inverted)\s+\(", line)
-            if m_rot:
-                disp_rot = m_rot.group(1)
-        elif in_conn and (" disconnected" in line or (line and not line.startswith(" "))):
-            in_conn = False
-        elif in_conn:
-            mm = re.match(r"^\s+(\d{3,4}x\d{3,4})\s", line)
-            if mm and mm.group(1) not in xrandr_modes:
-                xrandr_modes.append(mm.group(1))
+    wl_dir = "/run/ondeck-wayland"
+    wl_socks = sorted(fn for fn in os.listdir(wl_dir) if fn.startswith("wayland-") and not fn.endswith(".lock")) if os.path.isdir(wl_dir) else []
+    if wl_socks:
+        env_wl = dict(os.environ, XDG_RUNTIME_DIR=wl_dir, WAYLAND_DISPLAY=wl_socks[0])
+        wr = subprocess.check_output(["wlr-randr"], env=env_wl, stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+        tf_map = {"normal": "normal", "90": "right", "180": "inverted", "270": "left"}
+        wl_any_on = False
+        wl_cur = None
+        wl_modes = []
+        wl_mode_cur = ""
+        wl_rot_cur = "normal"
+        wl_rot_seen = False
+        for line in wr.splitlines():
+            if line and not line[0].isspace():
+                if wl_cur is None:
+                    wl_cur = line.split()[0]
+                    wl_found_output = True
+                else:
+                    break
+            elif wl_cur is not None:
+                s = line.strip()
+                if s.startswith("Enabled:"):
+                    en_val = s.split(":", 1)[1].strip().lower()
+                    if en_val == "yes":
+                        wl_any_on = True
+                elif s.startswith("Transform:"):
+                    tf_val = s.split(":", 1)[1].strip().lower()
+                    if tf_val in tf_map:
+                        wl_rot_cur = tf_map[tf_val]
+                        wl_rot_seen = True
+                else:
+                    mm = re.match(r"^(\d{3,4}x\d{3,4})\s+px\b", s)
+                    if mm:
+                        mstr = mm.group(1)
+                        if mstr not in wl_modes:
+                            wl_modes.append(mstr)
+                        if "current" in s:
+                            wl_mode_cur = mstr
+        # Also check all outputs for Enabled: yes in case multiple outputs exist
+        for line in wr.splitlines():
+            if line.strip().lower() == "enabled: yes":
+                wl_any_on = True
+                break
+        if wl_found_output:
+            wl_power = 1 if wl_any_on else 0
+            disp_out = wl_cur or ""
+            disp_mode = wl_mode_cur
+            xrandr_modes = wl_modes
+            if wl_rot_seen:
+                disp_rot = wl_rot_cur
+                disp_rot_detected = True
 except Exception:
     pass
+if not wl_found_output:
+    try:
+        xr = subprocess.check_output(["xrandr", "--current"], env=dict(os.environ, DISPLAY=":0"), stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+        in_conn = False
+        for line in xr.splitlines():
+            if " connected" in line:
+                disp_out = line.split()[0]
+                in_conn = True
+                disp_rot_detected = True
+                m_mode = re.search(r"(\d{3,4}x\d{3,4})\+\d+\+\d+\s*(?:\(([a-z\s]+)\))?", line)
+                if m_mode:
+                    disp_mode = m_mode.group(1)
+                m_rot = re.search(r"\b(left|right|inverted)\s+\(", line)
+                if m_rot:
+                    disp_rot = m_rot.group(1)
+            elif in_conn and (" disconnected" in line or (line and not line.startswith(" "))):
+                in_conn = False
+            elif in_conn:
+                mm = re.match(r"^\s+(\d{3,4}x\d{3,4})\s", line)
+                if mm and mm.group(1) not in xrandr_modes:
+                    xrandr_modes.append(mm.group(1))
+    except Exception:
+        pass
 if not disp_rot_detected:
     try:
         if os.path.isfile("/etc/ondeck-agent/config.json"):
@@ -388,8 +445,48 @@ info["display_mode"] = disp_mode
 info["display_rotation"] = disp_rot if disp_rot_detected else ""
 info["hdmi_connected"] = bool(disp_out)
 info["xrandr_modes"] = xrandr_modes
-dp = _run(["vcgencmd", "display_power"])
-info["display_power"] = 1 if "display_power=1" in dp else (0 if "display_power=0" in dp else None)
+disp_power = wl_power
+if disp_power is None:
+    try:
+        drm_root = "/sys/class/drm"
+        if os.path.isdir(drm_root):
+            conn_hdmi = []
+            for entry in sorted(os.listdir(drm_root)):
+                if "-HDMI-" not in entry:
+                    continue
+                cdir = os.path.join(drm_root, entry)
+                st_path = os.path.join(cdir, "status")
+                if not os.path.isfile(st_path):
+                    continue
+                with open(st_path, "r") as f:
+                    if f.read().strip().lower() != "connected":
+                        continue
+                en_val = ""
+                dpms_val = ""
+                if os.path.isfile(os.path.join(cdir, "enabled")):
+                    with open(os.path.join(cdir, "enabled"), "r") as f:
+                        en_val = f.read().strip().lower()
+                if os.path.isfile(os.path.join(cdir, "dpms")):
+                    with open(os.path.join(cdir, "dpms"), "r") as f:
+                        dpms_val = f.read().strip().lower()
+                conn_hdmi.append((en_val, dpms_val))
+            if conn_hdmi:
+                disp_power = 1 if any(e == "enabled" and d == "on" for e, d in conn_hdmi) else 0
+    except Exception:
+        pass
+if disp_power is None and disp_out and not disp_out.upper().startswith("XWAYLAND"):
+    try:
+        xsq = subprocess.check_output(["xset", "q"], env=dict(os.environ, DISPLAY=":0"), stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+        if re.search(r"Monitor is (Off|Standby|Suspend)", xsq):
+            disp_power = 0
+        elif "Monitor is On" in xsq:
+            disp_power = 1
+    except Exception:
+        pass
+if disp_power is None:
+    dp = _run(["vcgencmd", "display_power"])
+    disp_power = 1 if "display_power=1" in dp else (0 if "display_power=0" in dp else None)
+info["display_power"] = disp_power
 info["cec_available"] = os.path.exists("/dev/cec0") or os.path.exists("/dev/cec1") or os.path.exists("/usr/bin/cec-client")
 info["throttled"] = _run(["vcgencmd", "get_throttled"])
 
@@ -871,7 +968,7 @@ elif action == "install":
         "        dest = os.path.join(tmp, safe)\n"
         "        with open(dest, 'wb') as f:\n"
         "            f.write(base64.b64decode(b64))\n"
-        "        if safe in ('install.sh', 'ondeck-switch', 'agent.py'):\n"
+        "        if safe in ('install.sh', 'ondeck-switch', 'agent.py', 'ondeck-wifi-watchdog'):\n"
         "            os.chmod(dest, 0o755)\n"
         "    cmd = [os.path.join(tmp, 'install.sh'), '--server', p['server_url']]\n"
         "    if p.get('screen_id'):\n"
@@ -932,17 +1029,60 @@ elif action == "device_action":
         cmd = "nohup bash -c 'sleep 1; /sbin/poweroff' >/dev/null 2>&1 </dev/null & echo 'Shutdown scheduled'"
     elif cname == "display_on":
         cmd = (
-            'vcgencmd display_power 1 2>/dev/null || true; '
-            'DISPLAY=:0 xset dpms force on 2>/dev/null || true; '
-            'for d in /dev/cec0 /dev/cec1; do [ -e "$d" ] && cec-ctl -d "$d" --to 0 --image-view-on >/dev/null 2>&1 || true; done; '
+            'WL_DONE=0; '
+            'SOCK="$(ls -1 /run/ondeck-wayland/wayland-* 2>/dev/null | grep -v "\\.lock$" | head -n1 || true)"; '
+            'if [ -n "$SOCK" ] && [ -S "$SOCK" ] && command -v wlr-randr >/dev/null 2>&1; then '
+            '  WLD="$(basename "$SOCK")"; '
+            '  TF="$(python3 -c "import json,os; m={\'normal\':\'normal\',\'right\':\'90\',\'inverted\':\'180\',\'left\':\'270\'}; p=\'/etc/ondeck-agent/config.json\'; r=(json.load(open(p)).get(\'rotation\',\'\').strip().lower() if os.path.isfile(p) else \'\'); print(m.get(r,\'\'))" 2>/dev/null || true)"; '
+            '  OUTS="$(XDG_RUNTIME_DIR=/run/ondeck-wayland WAYLAND_DISPLAY="$WLD" wlr-randr 2>/dev/null | awk \'/^[^[:space:]]/{print $1}\')"; '
+            '  for OUT in $OUTS; do '
+            '    if [ -n "$TF" ]; then '
+            '      XDG_RUNTIME_DIR=/run/ondeck-wayland WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT" --on --transform "$TF" >/dev/null 2>&1 && WL_DONE=1 || true; '
+            '    else '
+            '      XDG_RUNTIME_DIR=/run/ondeck-wayland WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT" --on >/dev/null 2>&1 && WL_DONE=1 || true; '
+            '    fi; '
+            '  done; '
+            'fi; '
+            'if [ "$WL_DONE" = "0" ]; then '
+            '  vcgencmd display_power 1 2>/dev/null || true; '
+            '  DISPLAY=:0 xset dpms force on 2>/dev/null || true; '
+            '  DISPLAY=:0 xset -dpms s off s noblank 2>/dev/null || true; '
+            'fi; '
+            'if command -v cec-ctl >/dev/null 2>&1; then '
+            '  for d in /dev/cec0 /dev/cec1; do '
+            '    if [ -e "$d" ]; then '
+            '      cec-ctl -d "$d" --playback >/dev/null 2>&1 || true; '
+            '      cec-ctl -d "$d" --to 0 --image-view-on >/dev/null 2>&1 || true; '
+            '    fi; '
+            '  done; '
+            'fi; '
             'command -v cec-client >/dev/null 2>&1 && echo "on 0" | cec-client -s -d 1 >/dev/null 2>&1 || true; '
             'echo "Display ON sent"'
         )
     elif cname == "display_off":
         cmd = (
-            'vcgencmd display_power 0 2>/dev/null || true; '
-            'DISPLAY=:0 xset dpms force off 2>/dev/null || true; '
-            'for d in /dev/cec0 /dev/cec1; do [ -e "$d" ] && cec-ctl -d "$d" --to 0 --standby >/dev/null 2>&1 || true; done; '
+            'WL_DONE=0; '
+            'SOCK="$(ls -1 /run/ondeck-wayland/wayland-* 2>/dev/null | grep -v "\\.lock$" | head -n1 || true)"; '
+            'if [ -n "$SOCK" ] && [ -S "$SOCK" ] && command -v wlr-randr >/dev/null 2>&1; then '
+            '  WLD="$(basename "$SOCK")"; '
+            '  OUTS="$(XDG_RUNTIME_DIR=/run/ondeck-wayland WAYLAND_DISPLAY="$WLD" wlr-randr 2>/dev/null | awk \'/^[^[:space:]]/{print $1}\')"; '
+            '  for OUT in $OUTS; do '
+            '    XDG_RUNTIME_DIR=/run/ondeck-wayland WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT" --off >/dev/null 2>&1 && WL_DONE=1 || true; '
+            '  done; '
+            'fi; '
+            'if [ "$WL_DONE" = "0" ]; then '
+            '  DISPLAY=:0 xset +dpms 2>/dev/null || true; '
+            '  DISPLAY=:0 xset dpms force off 2>/dev/null || true; '
+            '  vcgencmd display_power 0 2>/dev/null || true; '
+            'fi; '
+            'if command -v cec-ctl >/dev/null 2>&1; then '
+            '  for d in /dev/cec0 /dev/cec1; do '
+            '    if [ -e "$d" ]; then '
+            '      cec-ctl -d "$d" --playback >/dev/null 2>&1 || true; '
+            '      cec-ctl -d "$d" --to 0 --standby >/dev/null 2>&1 || true; '
+            '    fi; '
+            '  done; '
+            'fi; '
             'command -v cec-client >/dev/null 2>&1 && echo "standby 0" | cec-client -s -d 1 >/dev/null 2>&1 || true; '
             'echo "Display OFF sent"'
         )
@@ -1171,7 +1311,7 @@ def run_remote_action(
         if screen_id:
             _validate_screen_id(screen_id)
         files_b64 = {}
-        for fn in ("agent.py", "ondeck-agent.service", "ondeck-switch", "install.sh"):
+        for fn in ("agent.py", "ondeck-agent.service", "ondeck-switch", "install.sh", "ondeck-wifi-watchdog", "ondeck-wifi-watchdog.service", "ondeck-wifi-watchdog.timer"):
             files_b64[fn] = base64.b64encode((config.PLAYER_DIR / fn).read_bytes()).decode("ascii")
         opts = {
             "files_b64": files_b64,

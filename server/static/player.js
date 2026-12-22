@@ -160,6 +160,9 @@
   let currentShow = null;
   let loadedUiVersion = null;
   let ws = null;
+  let wsConnected = false;
+  let wsPingTimer = null;
+  let wsLastSeenAt = 0;
   let wsRetryMs = 2000;
   let pollTimer = null;
   let refreshInFlight = null;
@@ -874,7 +877,17 @@
           await renderManifest(manifest, key);
         }
         if (pollTimer) clearTimeout(pollTimer);
-        pollTimer = setTimeout(refreshManifest, (manifest.poll_interval_sec || 30) * 1000);
+        if (!wsConnected && !atParam) {
+          pollTimer = setTimeout(() => {
+            if (isLocalKiosk && !isPreview) {
+              fetch("/local/sync", { method: "POST", headers: localPostHeaders(), body: "{}" }).catch(() => {}).finally(() => refreshManifest());
+            } else {
+              refreshManifest();
+            }
+          }, 12000);
+        } else {
+          pollTimer = setTimeout(refreshManifest, (manifest.poll_interval_sec || 30) * 1000);
+        }
       } catch (err) {
         hud.textContent = `offline/retry: ${err.message}`;
         if (pollTimer) clearTimeout(pollTimer);
@@ -905,10 +918,30 @@
     try {
       ws = new WebSocket(wsBase);
       ws.onopen = () => {
+        wsConnected = true;
         wsRetryMs = 2000;
-        refreshManifest();
+        wsLastSeenAt = Date.now();
+        if (wsPingTimer) clearInterval(wsPingTimer);
+        wsPingTimer = setInterval(() => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) {
+            clearInterval(wsPingTimer);
+            wsPingTimer = null;
+            return;
+          }
+          if (Date.now() - wsLastSeenAt > 45000) {
+            try { ws.close(); } catch {}
+            return;
+          }
+          try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+        }, 20000);
+        if (isLocalKiosk && !isPreview) {
+          fetch("/local/sync", { method: "POST", headers: localPostHeaders(), body: "{}" }).catch(() => {}).finally(() => refreshManifest());
+        } else {
+          refreshManifest();
+        }
       };
       ws.onmessage = (ev) => {
+        wsLastSeenAt = Date.now();
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "refresh" || msg.type === "alert") {
@@ -921,14 +954,18 @@
         } catch {}
       };
       ws.onclose = () => {
+        wsConnected = false;
+        if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
         const wait = wsRetryMs;
-        wsRetryMs = Math.min(30000, wsRetryMs * 2);
+        wsRetryMs = Math.min(15000, wsRetryMs * 2);
         setTimeout(connectWS, wait);
       };
       ws.onerror = () => { try { ws.close(); } catch {} };
     } catch {
+      wsConnected = false;
+      if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
       const wait = wsRetryMs;
-      wsRetryMs = Math.min(30000, wsRetryMs * 2);
+      wsRetryMs = Math.min(15000, wsRetryMs * 2);
       setTimeout(connectWS, wait);
     }
   }

@@ -1105,23 +1105,99 @@
   }
 
   // -------------------------------------------------------------------------
-  // LAYOUTS (Mini-Canvas Thumbnails + 4-Zone Drag/Resize Editor)
+  // LAYOUTS (Scaled Live Previews + Discover Templates + 4-Zone Editor)
   // -------------------------------------------------------------------------
-  function renderMiniCanvas(sh) {
+  function renderMiniCanvas(sh, maxW = 180, maxH = 92) {
     const cw = sh.canvas_width || 1920, ch = sh.canvas_height || 1080;
-    const sc = Math.min(180 / cw, 92 / ch);
-    const w = Math.round(cw * sc), h = Math.round(ch * sc);
+    const sc = Math.min(maxW / cw, maxH / ch);
+    const w = Math.max(16, Math.round(cw * sc)), h = Math.max(12, Math.round(ch * sc));
     const plMap = Object.fromEntries(state.playlists.map(p => [p.id, p]));
-    const regs = (sh.regions || []).map(r => {
-      const rx = ((r.left || 0) * sc).toFixed(1), ry = ((r.top || 0) * sc).toFixed(1);
-      const rw = ((r.width || cw) * sc).toFixed(1), rh = ((r.height || ch) * sc).toFixed(1);
-      const pl = r.kind === "playlist" ? plMap[r.playlist_id] : null;
-      const th = pl && pl.items.find(it => it.thumb_url);
-      if (th) return `<img src="${esc(th.thumb_url)}" style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;object-fit:cover;" />`;
-      const bg = r.kind === "html" ? "rgba(242,111,38,0.45)" : "rgba(37,99,235,0.45)";
-      return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;background:${bg};border:1px solid rgba(255,255,255,0.4);"></div>`;
+    const bgCanvas = (sh.background_color && sh.background_color !== "transparent") ? sh.background_color : "#000000";
+    const sorted = (sh.regions || []).slice().sort((a, b) => (a.zindex || 0) - (b.zindex || 0));
+    const regs = sorted.map(r => {
+      const rx = Math.round(r.left || 0), ry = Math.round(r.top || 0);
+      const rw = Math.max(2, Math.round(r.width || cw)), rh = Math.max(2, Math.round(r.height || ch));
+      const op = (r.opacity !== undefined && r.opacity !== null && Number.isFinite(Number(r.opacity)))
+        ? `opacity:${Math.max(0, Math.min(1, Number(r.opacity)))};` : "";
+      const zi = `z-index:${Math.round(r.zindex || 1)};`;
+      if (r.kind === "playlist") {
+        const pl = plMap[r.playlist_id] || null;
+        const th = pl && pl.items && pl.items.find(it => it.thumb_url);
+        if (th) {
+          const fit = r.fit === "fit" ? "contain" : "cover";
+          return `<img src="${esc(th.thumb_url)}" style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;${zi}${op}object-fit:${fit};display:block;" />`;
+        }
+        return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;${zi}${op}background:rgba(37,99,235,0.45);border:2px solid rgba(255,255,255,0.35);box-sizing:border-box;"></div>`;
+      }
+      if (r.kind === "url") {
+        return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;${zi}${op}background:rgba(14,165,233,0.45);border:2px solid rgba(255,255,255,0.4);box-sizing:border-box;"></div>`;
+      }
+      if (r.kind === "html") {
+        const cleanCss = O.sanitizeCssDecl(r.css || "");
+        if (r.shape) {
+          return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;${zi}${op}box-sizing:border-box;${cleanCss}"></div>`;
+        }
+        const fontFam = (r.fonts && r.fonts[0]) ? String(r.fonts[0]).replace(/["'\\]/g, "") : "Georgia";
+        const safeBody = O.sanitizeHtml(r.html || "");
+        return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;min-height:${rh}px;${zi}${op}box-sizing:border-box;overflow:hidden;font-family:'${esc(fontFam)}',Georgia,sans-serif;${cleanCss}">${safeBody}</div>`;
+      }
+      return "";
     }).join("");
-    return `<div style="position:relative;width:${w}px;height:${h}px;background:#000;overflow:hidden;border-radius:3px;">${regs}</div>`;
+    return `<div style="position:relative;width:${w}px;height:${h}px;background:${esc(bgCanvas)};overflow:hidden;border-radius:4px;box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08);"><div style="position:absolute;left:0;top:0;width:${cw}px;height:${ch}px;transform:scale(${sc});transform-origin:0 0;pointer-events:none;background:${esc(bgCanvas)};">${regs}</div></div>`;
+  }
+
+  function openUseTemplateModal(tpl) {
+    const orientLbl = (tpl.canvas_height || 1080) > (tpl.canvas_width || 1920) ? "Portrait (9:16)" : "Landscape (16:9)";
+    openModal({
+      title: `Template — ${tpl.name}`,
+      size: "wide",
+      bodyHtml: `
+        <div style="display:flex;flex-direction:column;gap:14px;">
+          <div class="tpl-modal-stage">${renderMiniCanvas(tpl, 520, 310)}</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="pill pill-orange">${esc(tpl.category)}</span>
+            <span class="pill pill-gray">${tpl.canvas_width}×${tpl.canvas_height} • ${orientLbl}</span>
+            <span class="pill pill-gray">${(tpl.regions || []).length} editable layer(s)</span>
+          </div>
+          <div class="muted" style="font-size:13px;">${esc(tpl.description || "")}</div>
+          <div class="form-field">
+            <label>New Layout Name*</label>
+            <input class="input" id="ut-name" value="${esc(tpl.name)}" placeholder="Enter a name for your copy..." />
+          </div>
+        </div>
+      `,
+      footerHtml: `<button class="btn btn-gray" id="ut-cancel">Cancel</button><button class="btn btn-primary" id="ut-ok">Use Template &amp; Edit</button>`,
+      onMount: (body, ft) => {
+        const inp = body.querySelector("#ut-name");
+        setTimeout(() => { inp.focus(); inp.select(); }, 20);
+        ft.querySelector("#ut-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#ut-ok").addEventListener("click", async () => {
+          const name = inp.value.trim();
+          if (!name) return toast("Layout name is required.", "err");
+          try {
+            const created = await api("/api/shows", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name,
+                canvas_width: tpl.canvas_width,
+                canvas_height: tpl.canvas_height,
+                background_color: tpl.background_color || "#000000",
+                regions: tpl.regions || [],
+              }),
+            });
+            closeModal();
+            state.layoutTab = "mine";
+            state.selectedRegionIdx = 0;
+            await loadAll();
+            toast(`Created "${name}" from template`, "ok");
+            navigate("layouts", { editingShowId: created.id });
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        });
+      },
+    });
   }
 
   function openAddLayoutModal() {
@@ -1147,7 +1223,7 @@
           const name = body.querySelector("#nl-name").value.trim(); if (!name) return toast("Name required.", "err");
           const [cw, ch] = sz.split("x").map(Number);
           const created = await api("/api/shows", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, canvas_width: cw, canvas_height: ch, regions: [] }) });
-          closeModal(); await loadAll(); navigate("layouts", { editingShowId: created.id });
+          closeModal(); state.layoutTab = "mine"; await loadAll(); navigate("layouts", { editingShowId: created.id });
         });
       },
     });
@@ -1156,6 +1232,97 @@
   function renderLayouts() {
     const el = document.getElementById("view-layouts");
     if (state.editingShowId) { O.views.renderLayoutEditor && O.views.renderLayoutEditor(el); return; }
+
+    const subTabsHtml = `
+      <div class="layout-subtabs">
+        <button type="button" class="layout-subtab ${state.layoutTab === "mine" ? "active" : ""}" id="lay-tab-mine">My Layouts (${state.shows.length})</button>
+        <button type="button" class="layout-subtab ${state.layoutTab === "templates" ? "active" : ""}" id="lay-tab-tpl">Discover Templates (${state.layoutTemplates.length})</button>
+      </div>`;
+
+    if (state.layoutTab === "templates") {
+      const q = (state.templateSearch || "").trim().toLowerCase();
+      const cats = ["All", ...(state.layoutTemplateCategories || [])];
+      const filtered = (state.layoutTemplates || []).filter(t => {
+        if (state.templateCategory && state.templateCategory !== "All" && t.category !== state.templateCategory) return false;
+        if (state.templateOrientation !== "all" && t.orientation !== state.templateOrientation) return false;
+        if (!q) return true;
+        const hay = `${t.name} ${t.category} ${t.description || ""} ${(t.tags || []).join(" ")}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      el.innerHTML = `
+        ${subTabsHtml}
+        <div class="tpl-hero">
+          <h2>What will you display today?</h2>
+          <p class="muted">Pick an original, royalty-free template and customize text, colors, shapes, and playlists in the Layout Editor.</p>
+          <div class="tpl-search-wrap">
+            <input type="search" class="input tpl-search-input" id="tpl-search" placeholder="Search templates (e.g. menu, giveaway, holiday, banquet)..." value="${esc(state.templateSearch)}" />
+            ${O.searchIconSvg()}
+          </div>
+        </div>
+        <div class="tpl-filter-bar">
+          <div class="tpl-cat-pills">
+            ${cats.map(c => `<button type="button" class="tpl-pill ${state.templateCategory === c ? "active" : ""}" data-tpl-cat="${esc(c)}">${esc(c)}</button>`).join("")}
+          </div>
+          <div class="tpl-filter-right">
+            <select class="select" id="tpl-orient" style="width:185px;">
+              <option value="all" ${state.templateOrientation === "all" ? "selected" : ""}>All orientations</option>
+              <option value="landscape" ${state.templateOrientation === "landscape" ? "selected" : ""}>Landscape (16:9)</option>
+              <option value="portrait" ${state.templateOrientation === "portrait" ? "selected" : ""}>Portrait (9:16)</option>
+            </select>
+            <button type="button" class="btn btn-primary" id="tpl-blank-btn">Create Blank Layout</button>
+          </div>
+        </div>
+        ${!filtered.length
+          ? `<div class="card muted" style="text-align:center;padding:42px;">No templates match your search. Try clearing filters or click <strong>Create Blank Layout</strong>.</div>`
+          : `<div class="tpl-grid">${filtered.map(t => `
+              <div class="tpl-card" data-tpl-preview="${esc(t.id)}">
+                <div class="tpl-preview-stage">${renderMiniCanvas(t, 290, 174)}</div>
+                <div class="tpl-card-body">
+                  <div class="tpl-card-title">${esc(t.name)}</div>
+                  <div class="tpl-card-desc muted">${esc(t.description || "")}</div>
+                  <div class="tpl-card-meta">
+                    <span class="pill pill-orange">${esc(t.category)}</span>
+                    <span class="pill pill-gray">${t.orientation === "portrait" ? "Portrait 9:16" : "Landscape 16:9"}</span>
+                  </div>
+                  <div class="tpl-card-actions">
+                    <button type="button" class="btn btn-sm" data-tpl-preview-btn="${esc(t.id)}">Preview</button>
+                    <button type="button" class="btn btn-sm btn-primary" data-tpl-use="${esc(t.id)}">Use Template</button>
+                  </div>
+                </div>
+              </div>`).join("")}</div>`}
+      `;
+
+      el.querySelector("#lay-tab-mine").addEventListener("click", () => { state.layoutTab = "mine"; renderLayouts(); });
+      el.querySelector("#lay-tab-tpl").addEventListener("click", () => { state.layoutTab = "templates"; renderLayouts(); });
+      el.querySelector("#tpl-search").addEventListener("input", (e) => {
+        const pos = e.target.selectionStart;
+        state.templateSearch = e.target.value;
+        renderLayouts();
+        const inp = el.querySelector("#tpl-search");
+        if (inp) { inp.focus(); if (pos !== null) inp.setSelectionRange(pos, pos); }
+      });
+      el.querySelectorAll("[data-tpl-cat]").forEach(b => b.addEventListener("click", () => {
+        state.templateCategory = b.dataset.tplCat; renderLayouts();
+      }));
+      el.querySelector("#tpl-orient").addEventListener("change", (e) => {
+        state.templateOrientation = e.target.value; renderLayouts();
+      });
+      el.querySelector("#tpl-blank-btn").addEventListener("click", openAddLayoutModal);
+      el.querySelectorAll("[data-tpl-use]").forEach(b => b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const tpl = state.layoutTemplates.find(x => x.id === b.dataset.tplUse);
+        if (tpl) openUseTemplateModal(tpl);
+      }));
+      el.querySelectorAll("[data-tpl-preview-btn], [data-tpl-preview]").forEach(b => b.addEventListener("click", (e) => {
+        if (e.target.closest("[data-tpl-use]")) return;
+        const id = b.dataset.tplPreviewBtn || b.dataset.tplPreview;
+        const tpl = state.layoutTemplates.find(x => x.id === id);
+        if (tpl) openUseTemplateModal(tpl);
+      }));
+      return;
+    }
+
     const q = state.layoutSearch.trim().toLowerCase();
     const list = state.shows.filter(sh => {
       if (state.layoutFilter === "multi" && (sh.regions || []).length <= 1 && !(sh.canvas_width && sh.canvas_height)) return false;
@@ -1171,11 +1338,11 @@
       </div></div>`;
 
     const bodyHtml = !list.length
-      ? `<div class="card muted" style="text-align:center;padding:36px;">No layouts yet. Click <strong>Add Layout</strong> to create one.</div>`
+      ? `<div class="card muted" style="text-align:center;padding:36px;">No layouts yet. Click <strong>Add Layout</strong> or browse <strong>Discover Templates</strong>.</div>`
       : state.layoutViewMode === "grid"
       ? `<div class="playlist-grid">` + list.map(sh => `
           <div class="playlist-card">
-            <div class="layout-mini-thumb" style="cursor:pointer;" data-open-show="${esc(sh.id)}">${renderMiniCanvas(sh)}</div>
+            <div class="layout-mini-thumb" style="cursor:pointer;height:142px;" data-open-show="${esc(sh.id)}">${renderMiniCanvas(sh, 240, 126)}</div>
             <div class="pl-card-body">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <button type="button" class="name-link" data-open-show="${esc(sh.id)}">${esc(sh.name)}</button>
@@ -1188,9 +1355,9 @@
               </div>
             </div>
           </div>`).join("") + `</div>`
-      : `<div class="yd-table-wrap"><table class="yd-table"><thead><tr><th style="width:90px;">Preview</th><th>Name</th><th>Resolution</th><th>Zones</th><th>Used By</th><th style="width:52px;text-align:right;">Actions</th></tr></thead><tbody>${list.map(sh => `
+      : `<div class="yd-table-wrap"><table class="yd-table"><thead><tr><th style="width:104px;">Preview</th><th>Name</th><th>Resolution</th><th>Zones</th><th>Used By</th><th style="width:52px;text-align:right;">Actions</th></tr></thead><tbody>${list.map(sh => `
           <tr>
-            <td><div style="cursor:pointer;transform:scale(0.5);transform-origin:left center;width:90px;height:46px;" data-open-show="${esc(sh.id)}">${renderMiniCanvas(sh)}</div></td>
+            <td><div style="cursor:pointer;" data-open-show="${esc(sh.id)}">${renderMiniCanvas(sh, 90, 48)}</div></td>
             <td><button type="button" class="name-link" data-open-show="${esc(sh.id)}">${esc(sh.name)}</button><div class="muted"><code>${esc(sh.id)}</code></div></td>
             <td>${sh.canvas_width && sh.canvas_height ? `${sh.canvas_width}×${sh.canvas_height}` : "Fullscreen"}</td>
             <td>${(sh.regions || []).length}</td>
@@ -1199,6 +1366,7 @@
           </tr>`).join("")}</tbody></table></div>`;
 
     el.innerHTML = `
+      ${subTabsHtml}
       <div class="toolbar">
         <div class="toolbar-left">
           <div class="search-wrap"><input type="search" class="input" id="lay-search" placeholder="Search layouts..." value="${esc(state.layoutSearch)}" style="width:230px;" />${O.searchIconSvg()}</div>
@@ -1212,9 +1380,12 @@
         </div>
       </div>
       ${bodyHtml}
-      <div class="bottom-action-bar"><button type="button" class="btn btn-primary" id="lay-new-btn">Add Layout</button><span class="muted">${list.length} layouts</span></div>
+      <div class="bottom-action-bar"><button type="button" class="btn btn-primary" id="lay-new-btn">Add Layout</button><button type="button" class="btn" id="lay-browse-tpl-btn">Browse Templates</button><span class="muted">${list.length} layouts</span></div>
     `;
 
+    el.querySelector("#lay-tab-mine").addEventListener("click", () => { state.layoutTab = "mine"; renderLayouts(); });
+    el.querySelector("#lay-tab-tpl").addEventListener("click", () => { state.layoutTab = "templates"; renderLayouts(); });
+    el.querySelector("#lay-browse-tpl-btn").addEventListener("click", () => { state.layoutTab = "templates"; renderLayouts(); });
     O.wireMenuToggles && O.wireMenuToggles(el);
     el.querySelector("#lay-search").addEventListener("input", (e) => {
       const pos = e.target.selectionStart;

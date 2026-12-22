@@ -1917,7 +1917,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.1"
+    assert mod.AGENT_VERSION == "1.3.2"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1950,7 +1950,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.1"
+    assert mod.AGENT_VERSION == "1.3.2"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -2414,7 +2414,7 @@ def test_player_canvas_does_not_flex_shrink_on_4k_layouts():
 
     canvas_block = player_html.split("#canvas {", 1)[1].split("}", 1)[0]
     assert "flex: none;" in canvas_block or "flex-shrink: 0" in canvas_block
-    assert "/static/player.js?v=10" in player_html
+    assert "/static/player.js?v=11" in player_html
 
     scale_block = player_js.split("function applyCanvasScaling(show) {", 1)[1].split("function playPlaylistRegion", 1)[0]
     assert 'canvas.style.flex = "none";' in scale_block
@@ -2675,3 +2675,256 @@ def test_schedule_and_default_content_all_media_types(seeded_env):
             client.delete(f"/api/schedules/{rid}", cookies=mis)
         client.delete(f"/api/media/{url_item['id']}?force=true", cookies=mis)
         client.delete(f"/api/screens/{sid}", cookies=mis)
+
+
+def test_fleet_display_power_supports_wayland_dpms_and_cec():
+    from server import fleet
+
+    remote = fleet.REMOTE_EXEC
+    assert 'wlr-randr --output "$OUT" --off' in remote
+    assert 'wlr-randr --output "$OUT" --on' in remote
+    assert "xset +dpms" in remote
+    assert 'cec-ctl -d "$d" --playback' in remote
+    assert "/run/ondeck-wayland" in remote
+    assert "enabled: yes" in remote
+    assert "/sys/class/drm" in remote
+
+
+def test_layout_templates_catalog_and_clone(seeded_env):
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    # Requires authentication
+    assert client.get("/api/layout-templates").status_code == 401
+
+    res = client.get("/api/layout-templates", cookies=mis)
+    assert res.status_code == 200
+    payload = res.json()
+    categories = payload.get("categories") or []
+    templates = payload.get("templates") or []
+    assert len(categories) >= 5
+    assert len(templates) >= 15
+
+    ids = set()
+    for tpl in templates:
+        assert tpl["id"] not in ids
+        ids.add(tpl["id"])
+        assert tpl["name"]
+        assert tpl["category"] in categories
+        assert tpl["orientation"] in ("landscape", "portrait")
+        assert int(tpl["canvas_width"]) > 0 and int(tpl["canvas_height"]) > 0
+        assert tpl["background_color"]
+        assert len(tpl["regions"]) > 0
+
+    # Clone first template into /api/shows and clean up
+    sample = templates[0]
+    cr = client.post(
+        "/api/shows",
+        json={
+            "name": f"Test Clone — {sample['name']}",
+            "canvas_width": sample["canvas_width"],
+            "canvas_height": sample["canvas_height"],
+            "background_color": sample["background_color"],
+            "regions": sample["regions"],
+        },
+        cookies=mis,
+    )
+    assert cr.status_code == 200, cr.text
+    created = cr.json()
+    try:
+        assert len(created["regions"]) == len(sample["regions"])
+    finally:
+        client.delete(f"/api/shows/{created['id']}", cookies=mis)
+
+
+def test_agent_resumable_download_and_wifi_resilience(tmp_path):
+    import hashlib
+    import http.server
+    import importlib.util
+    import threading
+    from pathlib import Path
+
+    # Load player/agent.py directly
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("ondeck_agent_test", root / "player" / "agent.py")
+    agent_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent_mod)
+
+    payload = (b"OnDeckResumableChunk-" * 4000) + b"END"
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    split = len(payload) // 2
+    seen_ranges = []
+
+    class FlakyRangeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            seen_ranges.append(rng)
+            if not rng:
+                # Truncate first response mid-stream without closing cleanly
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(payload[:split])
+                self.wfile.flush()
+                return
+            assert rng == f"bytes={split}-", f"Unexpected Range header: {rng}"
+            rem = payload[split:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {split}-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(rem)))
+            self.end_headers()
+            self.wfile.write(rem)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FlakyRangeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cache_dir = tmp_path / "cache"
+        cfg = {
+            "server_url": f"http://127.0.0.1:{port}",
+            "screen_id": "test_atm",
+            "cache_dir": str(cache_dir),
+            "device_token": "",
+        }
+        st = agent_mod.AgentState(cfg)
+        dest = cache_dir / "videos" / "test.mp4"
+        actual_sha = st._download_asset_resumable(
+            f"http://127.0.0.1:{port}/media/test",
+            str(dest),
+            expected_sha=expected_sha,
+            expected_bytes=len(payload),
+            max_attempts=3,
+        )
+        assert actual_sha == expected_sha
+        assert dest.read_bytes() == payload
+        assert seen_ranges[0] is None
+        assert seen_ranges[1] == f"bytes={split}-"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Check player.js keepalive & disconnected fallback polling + watchdog wiring
+    pjs = (root / "server" / "static" / "player.js").read_text("utf-8")
+    assert 'type: "ping"' in pjs
+    assert "wsLastSeenAt" in pjs
+    assert "/local/sync" in pjs
+    assert (root / "player" / "ondeck-wifi-watchdog").is_file()
+    assert "ondeck-wifi-watchdog.timer" in (root / "player" / "install.sh").read_text("utf-8")
+    assert "ondeck-wifi-watchdog.timer" in (root / "server" / "provisioner.py").read_text("utf-8")
+    assert "ondeck-wifi-watchdog.timer" in (root / "server" / "fleet.py").read_text("utf-8")
+
+
+def test_named_schedules_crud_and_resolution(seeded_env):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    tz = ZoneInfo("America/Los_Angeles")
+
+    shows = client.get("/api/shows", cookies=mis).json()
+    assert len(shows) >= 2
+    filler_show_id = shows[0]["id"]
+    rule_show_id = shows[1]["id"]
+
+    screens = client.get("/api/screens", cookies=mis).json()
+    assert len(screens) >= 1
+    screen_id = screens[0]["id"]
+    orig_default = screens[0].get("default_show_id")
+
+    # 1. Create named schedule
+    cr = client.post(
+        "/api/named-schedules",
+        json={"name": "Buffet Hours Test", "filler_show_id": filler_show_id},
+        cookies=mis,
+    )
+    assert cr.status_code == 200, cr.text
+    ns = cr.json()
+    sched_id = ns["id"]
+    assert ns["name"] == "Buffet Hours Test"
+    assert ns["filler_show_id"] == filler_show_id
+
+    # 2. List & PATCH named schedule
+    lst = client.get("/api/named-schedules", cookies=mis)
+    assert lst.status_code == 200
+    assert any(s["id"] == sched_id for s in lst.json())
+
+    pr = client.patch(
+        f"/api/named-schedules/{sched_id}",
+        json={"name": "Buffet Hours Renamed"},
+        cookies=mis,
+    )
+    assert pr.status_code == 200
+    assert pr.json()["name"] == "Buffet Hours Renamed"
+
+    # 3. Create weekly rule attached to named schedule (Friday 11:00-15:00)
+    rr = client.post(
+        "/api/schedules",
+        json={
+            "schedule_id": sched_id,
+            "name": "Friday Lunch",
+            "rule_type": "weekly",
+            "days_of_week": [4],
+            "start_time": "11:00",
+            "end_time": "15:00",
+            "show_id": rule_show_id,
+            "priority": 20,
+            "enabled": True,
+        },
+        cookies=mis,
+    )
+    assert rr.status_code == 200, rr.text
+    rule_id = rr.json()["id"]
+
+    rules_resp = client.get(f"/api/schedules?schedule_id={sched_id}", cookies=mis)
+    assert rules_resp.status_code == 200
+    assert any(r["id"] == rule_id and r["schedule_id"] == sched_id for r in rules_resp.json())
+
+    # 4. Assign named schedule as screen default_show_id
+    ur = client.patch(
+        f"/api/screens/{screen_id}",
+        json={"default_show_id": sched_id},
+        cookies=mis,
+    )
+    assert ur.status_code == 200, ur.text
+
+    screens_after = client.get("/api/screens", cookies=mis).json()
+    sc = next(s for s in screens_after if s["id"] == screen_id)
+    assert sc["default_content_type"] == "schedule"
+    assert sc["default_show_name"] == "Buffet Hours Renamed"
+    assert sc["schedule_rule_count"] >= 1
+
+    # 5. Verify resolve_screen_state picks rule inside window and filler outside window
+    conn = db.get_conn()
+    try:
+        # Inside Friday 11:00-15:00 (2026-12-25 is a Friday)
+        in_win = scheduler.resolve_screen_state(conn, screen_id, now=datetime(2026, 12, 25, 12, 30, tzinfo=tz))
+        assert in_win is not None
+        assert in_win["named_schedule"]["id"] == sched_id
+        assert in_win["show"]["id"] == rule_show_id
+
+        # Outside window (Tuesday 09:00)
+        out_win = scheduler.resolve_screen_state(conn, screen_id, now=datetime(2026, 12, 22, 9, 0, tzinfo=tz))
+        assert out_win is not None
+        assert out_win["named_schedule"]["id"] == sched_id
+        assert out_win["show"]["id"] == filler_show_id
+    finally:
+        conn.close()
+
+    # 6. Delete named schedule clears screen assignment and removes rules
+    dr = client.delete(f"/api/named-schedules/{sched_id}", cookies=mis)
+    assert dr.status_code == 200
+    assert client.get(f"/api/schedules?schedule_id={sched_id}", cookies=mis).json() == []
+    sc_after_del = next(s for s in client.get("/api/screens", cookies=mis).json() if s["id"] == screen_id)
+    assert sc_after_del["default_show_id"] is None
+
+    # Restore original default_show_id to keep fixture tidy
+    client.patch(f"/api/screens/{screen_id}", json={"default_show_id": orig_default}, cookies=mis)
+
+
+
+

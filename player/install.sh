@@ -68,6 +68,12 @@ install -D -m 0755 "${SRC_DIR}/agent.py" /opt/ondeck-agent/agent.py
 install -D -m 0755 "${SRC_DIR}/ondeck-switch" /usr/local/bin/ondeck-switch
 install -D -m 0644 "${SRC_DIR}/ondeck-agent.service" /etc/systemd/system/ondeck-agent.service
 
+if [[ -f "${SRC_DIR}/ondeck-wifi-watchdog" ]]; then
+  install -D -m 0755 "${SRC_DIR}/ondeck-wifi-watchdog" /usr/local/bin/ondeck-wifi-watchdog
+  install -D -m 0644 "${SRC_DIR}/ondeck-wifi-watchdog.service" /etc/systemd/system/ondeck-wifi-watchdog.service
+  install -D -m 0644 "${SRC_DIR}/ondeck-wifi-watchdog.timer" /etc/systemd/system/ondeck-wifi-watchdog.timer
+fi
+
 python3 - "$SERVER_URL" "$SERVER_URL_EXPLICIT" "$SCREEN_ID" "$SCREEN_ID_EXPLICIT" "$CACHE_DIR" "$PROFILE_DIR" <<'PYEOF'
 import json, os, sys
 server_url, explicit_srv, screen_id, explicit_sid, cache_dir, profile_dir = sys.argv[1:7]
@@ -117,6 +123,10 @@ os.replace(tmp_path, cfg_path)
 PYEOF
 
 systemctl daemon-reload
+
+if [[ -f /etc/systemd/system/ondeck-wifi-watchdog.timer ]]; then
+  systemctl enable --now ondeck-wifi-watchdog.timer >/dev/null 2>&1 || true
+fi
 
 echo "[OK] Installed ondeck-agent side-by-side (screen_id=${SCREEN_ID}, server=${SERVER_URL})."
 if [[ "$ACTIVATE" -eq 1 ]]; then

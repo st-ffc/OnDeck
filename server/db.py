@@ -71,9 +71,17 @@ CREATE TABLE IF NOT EXISTS screens (
     agent_version TEXT
 );
 
+CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    filler_show_id TEXT,
+    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
 CREATE TABLE IF NOT EXISTS schedule_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     screen_id TEXT NOT NULL,
+    schedule_id TEXT,
     name TEXT NOT NULL,
     rule_type TEXT NOT NULL,         -- weekly | once
     days_of_week_json TEXT,          -- [0..6] where 0=Mon, 6=Sun (for weekly)
@@ -216,6 +224,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
         sh_cols = {r["name"] for r in conn.execute("PRAGMA table_info(shows)").fetchall()}
         if "background_color" not in sh_cols:
             conn.execute("ALTER TABLE shows ADD COLUMN background_color TEXT DEFAULT '#000000'")
+
+        sr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedule_rules)").fetchall()}
+        if "schedule_id" not in sr_cols:
+            conn.execute("ALTER TABLE schedule_rules ADD COLUMN schedule_id TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_schedule_rules_sched ON schedule_rules(schedule_id)")
         conn.commit()
     finally:
         conn.close()
@@ -316,10 +329,21 @@ def row_to_show(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def row_to_named_schedule(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "filler_show_id": row["filler_show_id"],
+        "created_at": row["created_at"],
+    }
+
+
 def row_to_schedule(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "screen_id": row["screen_id"],
+        "schedule_id": row["schedule_id"] if "schedule_id" in keys else None,
         "name": row["name"],
         "rule_type": row["rule_type"],
         "days_of_week": _loads(row["days_of_week_json"], None),

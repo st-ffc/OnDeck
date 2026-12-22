@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, fleet, provisioner, sanitize, scheduler, thumbs, yodeck_compat
+from . import auth, config, db, fleet, provisioner, sanitize, scheduler, templates_catalog, thumbs, yodeck_compat
 from .ws_hub import hub
 
 _THUMB_SEM = asyncio.Semaphore(4)
@@ -598,10 +598,15 @@ async def api_list_screens():
         shows_by_id = {s["id"]: s for s in shows_list}
         playlists_by_id = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
         media_by_id = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+        named_schedules_by_id = {s["id"]: s for s in db.list_all(conn, "schedules", db.row_to_named_schedule)}
         rules_by_screen: Dict[str, List[Dict[str, Any]]] = {}
+        rules_by_schedule: Dict[str, List[Dict[str, Any]]] = {}
         for row in conn.execute("SELECT * FROM schedule_rules ORDER BY priority DESC, id").fetchall():
             r = db.row_to_schedule(row)
-            rules_by_screen.setdefault(r["screen_id"], []).append(r)
+            if r.get("schedule_id"):
+                rules_by_schedule.setdefault(r["schedule_id"], []).append(r)
+            else:
+                rules_by_screen.setdefault(r["screen_id"], []).append(r)
         group_members: Dict[int, List[str]] = {}
         for grow in conn.execute("SELECT id, screen_ids_json FROM screen_groups").fetchall():
             if grow["id"] is not None:
@@ -613,7 +618,9 @@ async def api_list_screens():
             "shows": shows_by_id,
             "playlists": playlists_by_id,
             "media": media_by_id,
+            "named_schedules": named_schedules_by_id,
             "rules_by_screen": rules_by_screen,
+            "rules_by_schedule": rules_by_schedule,
             "alerts": active_alerts,
             "group_members": group_members,
         }
@@ -621,11 +628,12 @@ async def api_list_screens():
             sc["ws_connected"] = hub.is_connected(sc["id"])
             sc["status"] = "online" if (sc["ws_connected"] or db.is_recently_seen(sc.get("last_seen"))) else "offline"
             sh_name, sh_type = scheduler.describe_content_target(
-                sc["default_show_id"], shows_by_id, playlists_by_id, media_by_id
+                sc["default_show_id"], shows_by_id, playlists_by_id, media_by_id, named_schedules=named_schedules_by_id
             )
             sc["default_show_name"] = sh_name
             sc["default_content_type"] = sh_type
-            sc["schedule_rule_count"] = len(rules_by_screen.get(sc["id"], []))
+            ns_cnt = len(rules_by_schedule.get(sc["default_show_id"], [])) if sc.get("default_show_id") in named_schedules_by_id else 0
+            sc["schedule_rule_count"] = len(rules_by_screen.get(sc["id"], [])) + ns_cnt
             manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt, preloaded=preloaded)
             if manifest:
                 sc["active_mode"] = manifest["mode"]
@@ -1706,6 +1714,11 @@ async def api_delete_playlist(playlist_id: str, force: bool = Query(default=Fals
 # Admin REST APIs — Shows / Layouts
 # ---------------------------------------------------------------------------
 
+@app.get("/api/layout-templates", dependencies=[Depends(auth.require_auth)])
+async def api_list_layout_templates():
+    return templates_catalog.get_layout_templates()
+
+
 @app.get("/api/shows", dependencies=[Depends(auth.require_auth)])
 async def api_list_shows():
     conn = db.get_conn()
@@ -1817,21 +1830,161 @@ async def api_delete_show(show_id: str, user: dict = Depends(auth.require_conten
 # Admin REST APIs — Schedules
 # ---------------------------------------------------------------------------
 
-@app.get("/api/schedules", dependencies=[Depends(auth.require_auth)])
-async def api_list_schedules(screen_id: Optional[str] = None):
+# ---------------------------------------------------------------------------
+# Admin REST APIs — Named Reusable Schedules (assignable under Screen Content)
+# ---------------------------------------------------------------------------
+
+def _enrich_named_schedule(conn: sqlite3.Connection, row: sqlite3.Row, shows_map, playlists_map, media_map) -> Dict[str, Any]:
+    ns = db.row_to_named_schedule(row)
+    fname, ftype = scheduler.describe_content_target(ns.get("filler_show_id"), shows_map, playlists_map, media_map)
+    ns["filler_show_name"] = fname
+    ns["filler_content_type"] = ftype
+    ns["rule_count"] = conn.execute("SELECT COUNT(*) FROM schedule_rules WHERE schedule_id = ?", (ns["id"],)).fetchone()[0]
+    assigned = conn.execute("SELECT id, name FROM screens WHERE default_show_id = ? ORDER BY name", (ns["id"],)).fetchall()
+    ns["screen_count"] = len(assigned)
+    ns["assigned_screen_names"] = [r["name"] for r in assigned]
+    return ns
+
+
+@app.get("/api/named-schedules", dependencies=[Depends(auth.require_auth)])
+async def api_list_named_schedules():
     conn = db.get_conn()
     try:
-        if screen_id:
-            rows = conn.execute("SELECT * FROM schedule_rules WHERE screen_id = ? ORDER BY priority DESC, id", (screen_id,)).fetchall()
+        shows_map = {s["id"]: s for s in db.list_all(conn, "shows", db.row_to_show)}
+        playlists_map = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+        media_map = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+        rows = conn.execute("SELECT * FROM schedules ORDER BY LOWER(name), id").fetchall()
+        return [_enrich_named_schedule(conn, r, shows_map, playlists_map, media_map) for r in rows]
+    finally:
+        conn.close()
+
+
+class NamedScheduleBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    filler_show_id: Optional[str] = None
+
+
+@app.post("/api/named-schedules")
+async def api_create_named_schedule(body: NamedScheduleBody, user: dict = Depends(auth.require_content_editor)):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Schedule name is required")
+    sid = (body.id or f"sched_{uuid.uuid4().hex[:8]}").strip()
+    filler_id = (body.filler_show_id or "").strip() or None
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        if filler_id and not _content_target_exists(conn, filler_id):
+            raise HTTPException(status_code=404, detail="Filler content item not found")
+        conn.execute(
+            "INSERT INTO schedules (id, name, filler_show_id) VALUES (?, ?, ?)",
+            (sid, name, filler_id),
+        )
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "created", "Schedule", name, actor=auth.format_actor(user))
+        conn.commit()
+        shows_map = {s["id"]: s for s in db.list_all(conn, "shows", db.row_to_show)}
+        playlists_map = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+        media_map = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+        row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sid,)).fetchone()
+        return _enrich_named_schedule(conn, row, shows_map, playlists_map, media_map)
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail=f"Schedule ID '{sid}' already exists")
+    finally:
+        conn.close()
+
+
+class NamedScheduleUpdateBody(BaseModel):
+    name: Optional[str] = None
+    filler_show_id: Optional[str] = None
+
+
+@app.patch("/api/named-schedules/{sched_id}")
+async def api_update_named_schedule(sched_id: str, body: NamedScheduleUpdateBody, user: dict = Depends(auth.require_content_editor)):
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        fields_set = getattr(body, "model_fields_set", getattr(body, "__fields_set__", set()))
+        new_name = body.name.strip() if ("name" in fields_set and body.name is not None) else row["name"]
+        if not new_name:
+            raise HTTPException(status_code=422, detail="Schedule name cannot be empty")
+        new_filler = ((body.filler_show_id or "").strip() or None) if "filler_show_id" in fields_set else row["filler_show_id"]
+        if new_filler and not _content_target_exists(conn, new_filler):
+            raise HTTPException(status_code=404, detail="Filler content item not found")
+        conn.execute(
+            "UPDATE schedules SET name = ?, filler_show_id = ? WHERE id = ?",
+            (new_name, new_filler, sched_id),
+        )
+        target_screens = {r["id"] for r in conn.execute("SELECT id FROM screens WHERE default_show_id = ?", (sched_id,)).fetchall()}
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "updated", "Schedule", new_name, actor=auth.format_actor(user))
+        conn.commit()
+        shows_map = {s["id"]: s for s in db.list_all(conn, "shows", db.row_to_show)}
+        playlists_map = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
+        media_map = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
+        updated = _enrich_named_schedule(conn, conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone(), shows_map, playlists_map, media_map)
+    finally:
+        conn.close()
+    if target_screens:
+        await hub.push_refresh(reason="named_schedule_updated", target_screen_ids=target_screens)
+    return updated
+
+
+@app.delete("/api/named-schedules/{sched_id}")
+async def api_delete_named_schedule(sched_id: str, user: dict = Depends(auth.require_content_editor)):
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        row = conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        sname = row["name"]
+        target_screens = {r["id"] for r in conn.execute("SELECT id FROM screens WHERE default_show_id = ?", (sched_id,)).fetchall()}
+        conn.execute("DELETE FROM schedule_rules WHERE schedule_id = ?", (sched_id,))
+        conn.execute("UPDATE screens SET default_show_id = NULL WHERE default_show_id = ?", (sched_id,))
+        conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "deleted", "Schedule", sname, actor=auth.format_actor(user))
+        conn.commit()
+    finally:
+        conn.close()
+    if target_screens:
+        await hub.push_refresh(reason="named_schedule_deleted", target_screen_ids=target_screens)
+    return {"deleted": sched_id}
+
+
+def _screens_using_schedule(conn: sqlite3.Connection, schedule_id: Optional[str], fallback_screen_id: Optional[str]) -> set:
+    if schedule_id:
+        return {r["id"] for r in conn.execute("SELECT id FROM screens WHERE default_show_id = ?", (schedule_id,)).fetchall()}
+    return {fallback_screen_id} if fallback_screen_id else set()
+
+
+@app.get("/api/schedules", dependencies=[Depends(auth.require_auth)])
+async def api_list_schedules(screen_id: Optional[str] = None, schedule_id: Optional[str] = None):
+    conn = db.get_conn()
+    try:
+        if schedule_id:
+            rows = conn.execute("SELECT * FROM schedule_rules WHERE schedule_id = ? ORDER BY priority DESC, id", (schedule_id,)).fetchall()
+        elif screen_id:
+            rows = conn.execute("SELECT * FROM schedule_rules WHERE screen_id = ? AND schedule_id IS NULL ORDER BY priority DESC, id", (screen_id,)).fetchall()
         else:
             rows = conn.execute("SELECT * FROM schedule_rules ORDER BY screen_id, priority DESC, id").fetchall()
         rules = [db.row_to_schedule(r) for r in rows]
         screens = {s["id"]: s["name"] for s in db.list_all(conn, "screens", db.row_to_screen)}
+        named_schedules_map = {s["id"]: s for s in db.list_all(conn, "schedules", db.row_to_named_schedule)}
         shows_map = {s["id"]: s for s in db.list_all(conn, "shows", db.row_to_show)}
         playlists_map = {p["id"]: p for p in db.list_all(conn, "playlists", db.row_to_playlist)}
         media_map = {m["id"]: m for m in db.list_all(conn, "media", db.row_to_media)}
         for r in rules:
-            r["screen_name"] = screens.get(r["screen_id"], r["screen_id"])
+            if r.get("schedule_id") and r["schedule_id"] in named_schedules_map:
+                r["screen_name"] = named_schedules_map[r["schedule_id"]]["name"]
+            else:
+                r["screen_name"] = screens.get(r["screen_id"], r["screen_id"])
             t_name, t_type = scheduler.describe_content_target(r["show_id"], shows_map, playlists_map, media_map)
             r["show_name"] = t_name or r["show_id"]
             r["content_type"] = t_type or "layout"
@@ -1851,7 +2004,8 @@ def _content_target_exists(conn: sqlite3.Connection, target_id: str) -> bool:
 
 
 class ScheduleCreateBody(BaseModel):
-    screen_id: str
+    screen_id: Optional[str] = None
+    schedule_id: Optional[str] = None
     name: str
     rule_type: str  # weekly | once
     show_id: str
@@ -1885,22 +2039,29 @@ def _validate_schedule_body(body: ScheduleCreateBody) -> None:
 @app.post("/api/schedules")
 async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(auth.require_content_editor)):
     _validate_schedule_body(body)
+    eff_sched_id = (body.schedule_id or "").strip() or None
+    eff_screen_id = (body.screen_id or "").strip() or eff_sched_id
+    if not eff_screen_id:
+        raise HTTPException(status_code=422, detail="screen_id or schedule_id is required")
     conn = db.get_conn()
     try:
         db.begin_immediate(conn)
+        if eff_sched_id and not conn.execute("SELECT 1 FROM schedules WHERE id = ?", (eff_sched_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Named schedule not found")
         if not _content_target_exists(conn, body.show_id):
             raise HTTPException(status_code=404, detail="Scheduled content item not found")
         cur = conn.execute(
             """INSERT INTO schedule_rules
-               (screen_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (screen_id, schedule_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                body.screen_id, body.name, body.rule_type,
+                eff_screen_id, eff_sched_id, body.name, body.rule_type,
                 json.dumps(body.days_of_week) if body.days_of_week is not None else None,
                 body.start_time, body.end_time, body.start_at, body.end_at,
                 body.show_id, body.priority, 1 if body.enabled else 0,
             ),
         )
+        targets = _screens_using_schedule(conn, eff_sched_id, eff_screen_id)
         db.bump_pending_changes(conn)
         db.log_activity(conn, "created", "Schedule", body.name, body.rule_type, actor=auth.format_actor(user))
         conn.commit()
@@ -1908,7 +2069,8 @@ async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(aut
         created = db.row_to_schedule(row)
     finally:
         conn.close()
-    await hub.push_refresh(reason="schedule_created", target_screen_ids={body.screen_id})
+    if targets:
+        await hub.push_refresh(reason="schedule_created", target_screen_ids=targets)
     return created
 
 
@@ -1924,27 +2086,32 @@ async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict
         if not _content_target_exists(conn, body.show_id):
             raise HTTPException(status_code=404, detail="Scheduled content item not found")
         old_screen_id = existing["screen_id"]
+        old_sched_id = existing["schedule_id"] if "schedule_id" in existing.keys() else None
+        eff_sched_id = (body.schedule_id or "").strip() or old_sched_id
+        eff_screen_id = (body.screen_id or "").strip() or eff_sched_id or old_screen_id
         conn.execute(
             """UPDATE schedule_rules
-               SET screen_id=?, name=?, rule_type=?, days_of_week_json=?,
+               SET screen_id=?, schedule_id=?, name=?, rule_type=?, days_of_week_json=?,
                    start_time=?, end_time=?, start_at=?, end_at=?,
                    show_id=?, priority=?, enabled=?
                WHERE id=?""",
             (
-                body.screen_id, body.name, body.rule_type,
+                eff_screen_id, eff_sched_id, body.name, body.rule_type,
                 json.dumps(body.days_of_week) if body.days_of_week is not None else None,
                 body.start_time, body.end_time, body.start_at, body.end_at,
                 body.show_id, body.priority, 1 if body.enabled else 0,
                 rule_id,
             ),
         )
+        targets = _screens_using_schedule(conn, old_sched_id, old_screen_id) | _screens_using_schedule(conn, eff_sched_id, eff_screen_id)
         db.bump_pending_changes(conn)
         db.log_activity(conn, "updated", "Schedule", body.name, body.rule_type, actor=auth.format_actor(user))
         conn.commit()
         updated = db.row_to_schedule(conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone())
     finally:
         conn.close()
-    await hub.push_refresh(reason="schedule_updated", target_screen_ids={old_screen_id, body.screen_id})
+    if targets:
+        await hub.push_refresh(reason="schedule_updated", target_screen_ids=targets)
     return updated
 
 
@@ -1956,14 +2123,17 @@ async def api_delete_schedule(rule_id: int, user: dict = Depends(auth.require_co
         if not row:
             raise HTTPException(status_code=404, detail="Schedule rule not found")
         sid = row["screen_id"]
+        sched_id = row["schedule_id"] if "schedule_id" in row.keys() else None
         rname = row["name"]
+        targets = _screens_using_schedule(conn, sched_id, sid)
         conn.execute("DELETE FROM schedule_rules WHERE id = ?", (rule_id,))
         db.bump_pending_changes(conn)
         db.log_activity(conn, "deleted", "Schedule", rname, actor=auth.format_actor(user))
         conn.commit()
     finally:
         conn.close()
-    await hub.push_refresh(reason="schedule_deleted", target_screen_ids={sid})
+    if targets:
+        await hub.push_refresh(reason="schedule_deleted", target_screen_ids=targets)
     return {"deleted": rule_id}
 
 

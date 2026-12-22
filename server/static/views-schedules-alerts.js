@@ -34,11 +34,48 @@
   // -------------------------------------------------------------------------
   // SCHEDULES — Overview List & 2-Column Editor
   // -------------------------------------------------------------------------
+  function openNamedScheduleModal(existing = null) {
+    const isEdit = Boolean(existing);
+    let fillerId = existing ? (existing.filler_show_id || "") : "";
+    openModal({
+      title: isEdit ? `Edit Schedule — ${existing.name}` : "New Named Schedule",
+      bodyHtml: `
+        <div class="form-field"><label>Schedule Name*</label><input class="input" id="ns-name" value="${esc(existing ? existing.name : "")}" placeholder="e.g. Lower Elevator" /></div>
+        <div class="form-field"><label>Filler (Default) Content</label><div id="ns-filler-picker"></div></div>
+      `,
+      footerHtml: `<button type="button" class="btn btn-gray" id="ns-cancel">Cancel</button><button type="button" class="btn btn-primary" id="ns-save">${isEdit ? "Save" : "Create Schedule"}</button>`,
+      onMount: (body, ft) => {
+        O.mountContentPicker(body.querySelector("#ns-filler-picker"), {
+          value: fillerId, allowEmpty: true, emptyLabel: "(None / Idle)", includeSchedules: false,
+          placeholder: "Search layouts, playlists, media...",
+          onChange: (v) => { fillerId = v; },
+        });
+        ft.querySelector("#ns-cancel").addEventListener("click", closeModal);
+        ft.querySelector("#ns-save").addEventListener("click", async () => {
+          const name = body.querySelector("#ns-name").value.trim();
+          if (!name) return toast("Schedule name is required.", "err");
+          try {
+            if (isEdit) {
+              await api(`/api/named-schedules/${encodeURIComponent(existing.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, filler_show_id: fillerId || null }) });
+              closeModal(); toast(`Updated "${name}"`, "ok"); await loadAll();
+            } else {
+              const created = await api("/api/named-schedules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, filler_show_id: fillerId || null }) });
+              closeModal(); toast(`Created "${name}"`, "ok"); await loadAll();
+              navigate("schedules", { scheduleNamedId: created.id });
+            }
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
   function renderSchedules() {
     const el = document.getElementById("view-schedules");
-    if (state.scheduleScreenId) { renderScheduleEditor(el); return; }
+    if (state.scheduleNamedId || state.scheduleScreenId) { renderScheduleEditor(el); return; }
 
     const q = state.schedSearch.trim().toLowerCase();
+    const namedList = (state.namedSchedules || [])
+      .filter(ns => !q || ns.name.toLowerCase().includes(q) || (ns.filler_show_name || "").toLowerCase().includes(q));
     const scoped = O.screensInActiveGroup()
       .filter(s => !q || s.name.toLowerCase().includes(q) || (s.active_show_name || "").toLowerCase().includes(q))
       .slice()
@@ -50,21 +87,47 @@
           <div class="search-wrap"><input type="search" class="input" id="sch-ov-search" placeholder="Search schedules / screens..." value="${esc(state.schedSearch)}" style="width:260px;" />${O.searchIconSvg()}</div>
         </div>
         <div class="toolbar-right">
+          <button type="button" class="btn btn-primary" id="sch-new-named-btn">+ Add Schedule</button>
           <button type="button" class="btn btn-icon" id="sch-ov-refresh" title="Refresh">&#8635;</button>
         </div>
       </div>
+
       <div class="list-meta-bar">
-        <div><div class="list-meta-title">All Schedules</div><div class="list-meta-sub">${scoped.length} screen schedule(s)</div></div>
+        <div><div class="list-meta-title">Reusable Schedules</div><div class="list-meta-sub">${namedList.length} schedule(s) — assignable under Screen Content</div></div>
+      </div>
+      <div class="yd-table-wrap" style="margin-bottom:22px;">
+        <table class="yd-table">
+          <thead><tr><th>Name</th><th>Events</th><th>Filler Content</th><th>Assigned Screens</th><th style="width:52px;text-align:right;">Actions</th></tr></thead>
+          <tbody>
+            ${namedList.length ? namedList.map(ns => `
+              <tr>
+                <td><button type="button" class="name-link" data-open-named="${esc(ns.id)}">${esc(ns.name)}</button><div class="muted"><code>${esc(ns.id)}</code></div></td>
+                <td>${ns.rule_count ? `<span class="pill pill-orange">${ns.rule_count} rule(s)</span>` : `<span class="muted">0 rules</span>`}</td>
+                <td>${ns.filler_show_name ? esc(ns.filler_show_name) : `<span class="muted">None (Idle)</span>`}</td>
+                <td>${ns.screen_count ? `<span class="pill pill-blue">${ns.screen_count} screen(s)</span>` : `<span class="muted">Unassigned</span>`}</td>
+                <td style="text-align:right;"><div class="action-menu-wrap"><button type="button" class="btn-icon-dots" data-menu-toggle>&#8942;</button><div class="action-menu-dropdown hidden">
+                  <button type="button" class="action-menu-item" data-nsact="edit" data-nsid="${esc(ns.id)}">Edit Calendar</button>
+                  <button type="button" class="action-menu-item" data-nsact="meta" data-nsid="${esc(ns.id)}">Rename / Filler</button>
+                  <div class="action-menu-divider"></div>
+                  <button type="button" class="action-menu-item danger" data-nsact="delete" data-nsid="${esc(ns.id)}">Delete</button>
+                </div></div></td>
+              </tr>`).join("") : `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px;">No reusable schedules yet. Click <strong>+ Add Schedule</strong> to create one.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="list-meta-bar">
+        <div><div class="list-meta-title">Per-Screen Schedules</div><div class="list-meta-sub">${scoped.length} screen(s)</div></div>
       </div>
       <div class="yd-table-wrap">
         <table class="yd-table">
-          <thead><tr><th>Screen / Schedule</th><th>Rules</th><th>Filler (Default) Content</th><th>Active Now</th><th style="width:52px;text-align:right;">Actions</th></tr></thead>
+          <thead><tr><th>Screen</th><th>Rules</th><th>Screen Content (Default)</th><th>Active Now</th><th style="width:52px;text-align:right;">Actions</th></tr></thead>
           <tbody>
             ${scoped.map(s => `
               <tr>
                 <td><button type="button" class="name-link" data-open-sched="${esc(s.id)}">${esc(s.name)}</button><div class="muted">${(s.groups || []).map(esc).join(", ") || "All"}</div></td>
                 <td>${s.schedule_rule_count ? `<span class="pill pill-orange">${s.schedule_rule_count} rule(s)</span>` : `<span class="muted">0 rules</span>`}</td>
-                <td>${s.default_show_name ? esc(s.default_show_name) : `<span class="muted">None (Idle)</span>`}</td>
+                <td>${s.default_show_name ? `${s.default_content_type === "schedule" ? `<span class="pill pill-blue" style="margin-right:4px;">Schedule</span>` : ""}${esc(s.default_show_name)}` : `<span class="muted">None (Idle)</span>`}</td>
                 <td>${s.active_show_name ? `<span class="orange-link">${esc(s.active_show_name)}</span>` : `<span class="muted">Idle</span>`}</td>
                 <td style="text-align:right;"><div class="action-menu-wrap"><button type="button" class="btn-icon-dots" data-menu-toggle>&#8942;</button><div class="action-menu-dropdown hidden">
                   <button type="button" class="action-menu-item" data-sact="edit" data-sid="${esc(s.id)}">Edit Calendar</button>
@@ -84,6 +147,20 @@
       if (pos !== null) n.setSelectionRange(pos, pos);
     });
     el.querySelector("#sch-ov-refresh").addEventListener("click", () => loadAll());
+    el.querySelector("#sch-new-named-btn").addEventListener("click", () => openNamedScheduleModal(null));
+    el.querySelectorAll("[data-open-named]").forEach(b => b.addEventListener("click", () => navigate("schedules", { scheduleNamedId: b.dataset.openNamed })));
+    el.querySelectorAll("[data-nsact]").forEach(b => b.addEventListener("click", async () => {
+      closeAllActionMenus();
+      const ns = (state.namedSchedules || []).find(x => x.id === b.dataset.nsid);
+      if (!ns) return;
+      if (b.dataset.nsact === "edit") navigate("schedules", { scheduleNamedId: ns.id });
+      else if (b.dataset.nsact === "meta") openNamedScheduleModal(ns);
+      else if (b.dataset.nsact === "delete") {
+        if (!(await confirmModal({ title: `Delete "${ns.name}"?`, message: `This removes ${ns.rule_count || 0} rule(s) and clears Screen Content on ${ns.screen_count || 0} assigned screen(s).`, confirmLabel: "Delete Schedule", danger: true }))) return;
+        try { await api(`/api/named-schedules/${encodeURIComponent(ns.id)}`, { method: "DELETE" }); toast(`Deleted "${ns.name}"`, "ok"); await loadAll(); }
+        catch (err) { toast(err.message, "err"); }
+      }
+    }));
     el.querySelectorAll("[data-open-sched]").forEach(b => b.addEventListener("click", () => navigate("schedules", { scheduleScreenId: b.dataset.openSched })));
     el.querySelectorAll("[data-sact]").forEach(b => b.addEventListener("click", () => {
       closeAllActionMenus();
@@ -93,10 +170,19 @@
   }
 
   function renderScheduleEditor(el) {
-    const sid = state.scheduleScreenId;
-    const sc = state.screens.find(s => s.id === sid);
-    if (!sc) { state.scheduleScreenId = null; renderSchedules(); return; }
-    const rules = state.schedules.filter(r => r.screen_id === sid).slice().sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.id - b.id);
+    const isNamed = Boolean(state.scheduleNamedId);
+    const ns = isNamed ? (state.namedSchedules || []).find(s => s.id === state.scheduleNamedId) : null;
+    const sc = !isNamed ? state.screens.find(s => s.id === state.scheduleScreenId) : null;
+    if (isNamed && !ns) { state.scheduleNamedId = null; renderSchedules(); return; }
+    if (!isNamed && !sc) { state.scheduleScreenId = null; renderSchedules(); return; }
+    const sid = isNamed ? ns.id : sc.id;
+    const titleName = isNamed ? ns.name : sc.name;
+    const fillerId = isNamed ? ns.filler_show_id : sc.default_show_id;
+    const fillerName = isNamed ? ns.filler_show_name : sc.default_show_name;
+    const rules = state.schedules
+      .filter(r => isNamed ? r.schedule_id === ns.id : (r.screen_id === sc.id && !r.schedule_id))
+      .slice()
+      .sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.id - b.id);
     const anchor = state.schedAnchorDate || new Date();
     const today = new Date();
     const mon = mondayOf(anchor);
@@ -194,11 +280,11 @@
       <div class="detail-header">
         <div>
           <button type="button" class="detail-back" id="sch-back">&larr; All Schedules</button>
-          <h2 class="detail-title">${esc(sc.name)}</h2>
+          <h2 class="detail-title">${esc(titleName)}${isNamed ? ` <span class="pill pill-blue" style="vertical-align:middle;font-size:11px;margin-left:6px;">Reusable Schedule</span>` : ""}</h2>
+          ${isNamed ? `<div class="muted" style="font-size:12px;margin-top:2px;">Assigned to ${ns.screen_count || 0} screen(s)${ns.assigned_screen_names && ns.assigned_screen_names.length ? `: ${ns.assigned_screen_names.map(esc).join(", ")}` : ""}</div>` : ""}
         </div>
         <div style="display:flex;gap:8px;">
-          <button type="button" class="btn" id="sch-preview-btn">Preview at Time</button>
-          <button type="button" class="btn btn-primary" id="sch-push-btn">Push to Screen</button>
+          ${isNamed ? `<button type="button" class="btn" id="sch-edit-meta-btn">Rename / Settings</button>` : `<button type="button" class="btn" id="sch-preview-btn">Preview at Time</button><button type="button" class="btn btn-primary" id="sch-push-btn">Push to Screen</button>`}
         </div>
       </div>
 
@@ -237,10 +323,8 @@
 
           <div class="filler-card">
             <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.4px;opacity:0.9;">Filler (Default) Content</div>
-            <div style="font-weight:700;font-size:13.5px;margin:4px 0 8px;">${esc(sc.default_show_name || "None (Idle)")}</div>
-            <select class="select" id="sch-filler-sel" style="width:100%;font-size:12px;padding:5px 7px;">
-              ${O.contentSelectOptionsHtml(sc.default_show_id, { allowEmpty: true })}
-            </select>
+            <div style="font-weight:700;font-size:13.5px;margin:4px 0 8px;">${esc(fillerName || "None (Idle)")}</div>
+            <div id="sch-filler-picker"></div>
           </div>
         </div>
       </div>
@@ -250,14 +334,18 @@
     if (scArea) scArea.scrollTop = 6 * pxPerHr;
 
     el.querySelector("#sch-back").addEventListener("click", () => navigate("schedules", { resetSchedule: true }));
-    el.querySelector("#sch-preview-btn").addEventListener("click", () => O.openPreviewModal(sid));
-    el.querySelector("#sch-push-btn").addEventListener("click", async () => {
+    const emBtn = el.querySelector("#sch-edit-meta-btn");
+    if (emBtn && ns) emBtn.addEventListener("click", () => openNamedScheduleModal(ns));
+    const pvBtn = el.querySelector("#sch-preview-btn");
+    if (pvBtn) pvBtn.addEventListener("click", () => O.openPreviewModal(sid));
+    const psBtn = el.querySelector("#sch-push-btn");
+    if (psBtn) psBtn.addEventListener("click", async () => {
       try {
         await api(`/api/screens/${encodeURIComponent(sid)}/push`, { method: "POST" });
-        toast(`Pushed schedule to ${sc.name}`, "ok"); await loadAll();
+        toast(`Pushed schedule to ${titleName}`, "ok"); await loadAll();
       } catch (err) { toast(err.message, "err"); }
     });
-    el.querySelector("#sch-add-btn").addEventListener("click", () => openScheduleRuleModal(null, sid));
+    el.querySelector("#sch-add-btn").addEventListener("click", () => openScheduleRuleModal(null, sid, {}, isNamed ? ns.id : null));
     el.querySelector("#sch-today").addEventListener("click", () => { state.schedAnchorDate = new Date(); renderScheduleEditor(el); });
     el.querySelector("#sch-prev").addEventListener("click", () => {
       const d = new Date(anchor);
@@ -272,14 +360,27 @@
       state.schedAnchorDate = d; renderScheduleEditor(el);
     });
     el.querySelectorAll("[data-sv]").forEach(b => b.addEventListener("click", () => { state.schedViewMode = b.dataset.sv; renderScheduleEditor(el); }));
-    el.querySelector("#sch-filler-sel").addEventListener("change", async (e) => {
-      try { await api(`/api/screens/${encodeURIComponent(sid)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ default_show_id: e.target.value }) }); toast("Updated Filler Content", "ok"); await loadAll(); }
-      catch (err) { toast(err.message, "err"); }
+    O.mountContentPicker(el.querySelector("#sch-filler-picker"), {
+      value: fillerId || "",
+      allowEmpty: true,
+      emptyLabel: "(None / Idle)",
+      includeSchedules: !isNamed,
+      placeholder: "Search filler content...",
+      onChange: async (newVal) => {
+        try {
+          if (isNamed) {
+            await api(`/api/named-schedules/${encodeURIComponent(ns.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filler_show_id: newVal || null }) });
+          } else {
+            await api(`/api/screens/${encodeURIComponent(sid)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ default_show_id: newVal || null }) });
+          }
+          toast("Updated Filler Content", "ok"); await loadAll();
+        } catch (err) { toast(err.message, "err"); }
+      },
     });
     el.querySelectorAll("[data-edit-rule]").forEach(b => b.addEventListener("click", (e) => {
       e.stopPropagation();
       const rule = state.schedules.find(r => r.id === Number(b.dataset.editRule));
-      if (rule) openScheduleRuleModal(rule, sid);
+      if (rule) openScheduleRuleModal(rule, sid, {}, isNamed ? ns.id : null);
     }));
     el.querySelectorAll("[data-toggle-rule]").forEach(cb => cb.addEventListener("change", async (e) => {
       e.stopPropagation();
@@ -300,7 +401,7 @@
         st = `${String(hr).padStart(2, "0")}:00`;
         en = `${String(hr + 2).padStart(2, "0")}:00`;
       }
-      openScheduleRuleModal(null, sid, { days_of_week: [dayIdx], start_time: st, end_time: en, start_at: `${dStr}T${st}:00`, end_at: `${dStr}T${en}:00` });
+      openScheduleRuleModal(null, sid, { days_of_week: [dayIdx], start_time: st, end_time: en, start_at: `${dStr}T${st}:00`, end_at: `${dStr}T${en}:00` }, isNamed ? ns.id : null);
     }));
     // Drag-to-reorder priority in Events List
     let dragIdx = null;
@@ -326,7 +427,7 @@
     });
   }
 
-  function openScheduleRuleModal(rule, defaultScreenId, prefill = {}) {
+  function openScheduleRuleModal(rule, defaultScreenId, prefill = {}, scheduleId = null) {
     if (!state.shows.length && !state.playlists.length && !state.media.length) {
       toast("Upload media or create a layout/playlist first before adding a schedule event.", "err");
       return;
@@ -335,15 +436,15 @@
     const todayStr = isoDate(new Date());
     const firstContentId = (state.shows[0] && state.shows[0].id) || (state.playlists[0] && state.playlists[0].id) || (state.media[0] && state.media[0].id) || "";
     const r = rule ? JSON.parse(JSON.stringify(rule)) : {
-      screen_id: defaultScreenId, name: "", rule_type: "weekly",
+      screen_id: defaultScreenId,
+      schedule_id: scheduleId || null,
+      name: "", rule_type: "weekly",
       days_of_week: prefill.days_of_week || [0, 1, 2, 3, 4],
       start_time: prefill.start_time || "11:00", end_time: prefill.end_time || "15:00",
       start_at: prefill.start_at || `${todayStr}T09:00:00`,
       end_at: prefill.end_at || `${todayStr}T17:00:00`,
       show_id: firstContentId, priority: 20, enabled: true,
     };
-    const initMeta = isEdit ? O.contentMeta(r.show_id) : null;
-    let contentFilter = initMeta ? initMeta.kind : "all";
 
     const draw = () => {
       openModal({
@@ -351,19 +452,7 @@
         bodyHtml: `
           <div class="yd-section-title">Settings</div>
           <div class="form-field"><label>Event Name*</label><input class="input" id="sr-name" value="${esc(r.name)}" placeholder="e.g. Friday Lunch" /></div>
-          <div class="form-grid">
-            <div class="form-field"><label>Content Type</label>
-              <select class="select" id="sr-ctype">
-                <option value="all" ${contentFilter === "all" ? "selected" : ""}>All Content</option>
-                <option value="layout" ${contentFilter === "layout" ? "selected" : ""}>Layouts</option>
-                <option value="playlist" ${contentFilter === "playlist" ? "selected" : ""}>Playlists</option>
-                <option value="image" ${contentFilter === "image" ? "selected" : ""}>Images</option>
-                <option value="video" ${contentFilter === "video" ? "selected" : ""}>Videos</option>
-                <option value="url" ${contentFilter === "url" ? "selected" : ""}>Web Pages</option>
-              </select>
-            </div>
-            <div class="form-field"><label>Content</label><select class="select" id="sr-show">${O.contentSelectOptionsHtml(r.show_id, { filterType: contentFilter })}</select></div>
-          </div>
+          <div class="form-field"><label>Content*</label><div id="sr-content-picker"></div></div>
           <div class="yd-section-title" style="margin-top:8px;">Repeat Options</div>
           <div class="form-grid">
             <div class="form-field"><label>Repeat</label>
@@ -400,13 +489,12 @@
         `,
         onMount: (body, ft) => {
           body.querySelector("#sr-name").addEventListener("input", (e) => { r.name = e.target.value; });
-          const srShow = body.querySelector("#sr-show");
-          const srCtype = body.querySelector("#sr-ctype");
-          srShow.addEventListener("change", (e) => { r.show_id = e.target.value; });
-          srCtype.addEventListener("change", (e) => {
-            contentFilter = e.target.value;
-            srShow.innerHTML = O.contentSelectOptionsHtml(r.show_id, { filterType: contentFilter });
-            r.show_id = srShow.value || "";
+          O.mountContentPicker(body.querySelector("#sr-content-picker"), {
+            value: r.show_id || "",
+            allowEmpty: false,
+            includeSchedules: false,
+            placeholder: "Type to filter layouts, playlists, media...",
+            onChange: (val) => { r.show_id = val; },
           });
           body.querySelector("#sr-pri").addEventListener("change", (e) => { r.priority = parseInt(e.target.value, 10) || 20; });
           const stEl = body.querySelector("#sr-st"), enEl = body.querySelector("#sr-en");
@@ -443,6 +531,7 @@
           ft.querySelector("#sr-save").addEventListener("click", async () => {
             const payload = {
               screen_id: r.screen_id,
+              schedule_id: r.schedule_id || null,
               name: (body.querySelector("#sr-name").value || "").trim(),
               rule_type: r.rule_type,
               show_id: r.show_id,

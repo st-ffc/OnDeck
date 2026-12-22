@@ -164,10 +164,13 @@ def describe_content_target(
     shows: Dict[str, Dict[str, Any]],
     playlists: Dict[str, Dict[str, Any]],
     media: Dict[str, Dict[str, Any]],
+    named_schedules: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Return (display_name, content_type) for a Layout, Playlist, or Media ID."""
+    """Return (display_name, content_type) for a Schedule, Layout, Playlist, or Media ID."""
     if not target_id:
         return None, None
+    if named_schedules and target_id in named_schedules:
+        return named_schedules[target_id].get("name"), "schedule"
     sh = shows.get(target_id)
     if sh:
         return sh.get("name"), "layout"
@@ -316,19 +319,49 @@ def resolve_screen_state(
         rules_for_screen = preloaded["rules_by_screen"].get(screen["id"], [])
     else:
         rule_rows = conn.execute(
-            "SELECT * FROM schedule_rules WHERE screen_id = ? AND enabled = 1",
+            "SELECT * FROM schedule_rules WHERE screen_id = ? AND enabled = 1 AND (schedule_id IS NULL OR schedule_id = '')",
             (screen["id"],),
         ).fetchall()
         rules_for_screen = [db.row_to_schedule(r) for r in rule_rows]
 
     matching_rules = [r for r in rules_for_screen if _rule_matches_now(r, local_now)]
     active_rule = None
+    named_sched_meta = None
     if matching_rules:
         matching_rules.sort(key=lambda r: (r["priority"], 1 if r["rule_type"] == "once" else 0, r["id"]), reverse=True)
         active_rule = matching_rules[0]
         show_id = active_rule["show_id"]
     else:
-        show_id = screen.get("default_show_id")
+        default_id = screen.get("default_show_id")
+        named_sched = None
+        if default_id:
+            if preloaded and "named_schedules" in preloaded:
+                named_sched = preloaded["named_schedules"].get(default_id)
+            else:
+                ns_row = conn.execute("SELECT * FROM schedules WHERE id = ?", (default_id,)).fetchone()
+                named_sched = db.row_to_named_schedule(ns_row) if ns_row else None
+        if named_sched:
+            named_sched_meta = {"id": named_sched["id"], "name": named_sched["name"]}
+            if preloaded and "rules_by_schedule" in preloaded:
+                ns_rules = preloaded["rules_by_schedule"].get(named_sched["id"], [])
+            else:
+                ns_rows = conn.execute(
+                    "SELECT * FROM schedule_rules WHERE schedule_id = ? AND enabled = 1",
+                    (named_sched["id"],),
+                ).fetchall()
+                ns_rules = [db.row_to_schedule(r) for r in ns_rows]
+            ns_matches = [r for r in ns_rules if _rule_matches_now(r, local_now)]
+            if ns_matches:
+                ns_matches.sort(key=lambda r: (r["priority"], 1 if r["rule_type"] == "once" else 0, r["id"]), reverse=True)
+                active_rule = ns_matches[0]
+                show_id = active_rule["show_id"]
+            else:
+                show_id = named_sched.get("filler_show_id")
+        else:
+            show_id = default_id
+
+    if named_sched_meta:
+        base["named_schedule"] = named_sched_meta
 
     if not show_id:
         base.update({
