@@ -1918,7 +1918,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.4.0"
+    assert mod.AGENT_VERSION == "1.4.1"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1951,7 +1951,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.4.0"
+    assert mod.AGENT_VERSION == "1.4.1"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -3077,7 +3077,7 @@ def test_security_hardening_five_fixes(seeded_env, monkeypatch, tmp_path):
 
     # Release meta exposes signature fields once signed
     meta = client.get("/api/player/agent/meta").json()
-    assert meta["version"] == "1.4.0"
+    assert meta["version"] == "1.4.1"
     assert meta["sig_alg"] == "ecdsa-sha256"
     assert meta["agent_sig_b64"]
     assert meta["switch_sig_b64"]
@@ -3768,12 +3768,52 @@ def test_widgets_weather_monitor_and_agent_helpers(seeded_env, monkeypatch):
     spec = importlib.util.spec_from_file_location("ondeck_agent_v140", agent_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.AGENT_VERSION == "1.4.0"
+    assert mod.AGENT_VERSION == "1.4.1"
     telem = mod.collect_telemetry()
     assert isinstance(telem, dict)
     assert "watchdog_allow_reboot" in telem
     assert mod._eval_working_hours_local({"enabled": False}) is None
     assert mod._eval_working_hours_local({"enabled": True, "windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "00:00", "end": "00:00"}]}) is True
+
+
+def test_kiosk_resolution_selection_and_fleet_persistence(tmp_path):
+    import importlib.util
+    from server import fleet
+
+    agent_path = Path(__file__).resolve().parent.parent / "player" / "agent.py"
+    spec = importlib.util.spec_from_file_location("ondeck_agent_v141", agent_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.AGENT_VERSION == "1.4.1"
+
+    # Explicit 1920x1080
+    s1 = mod._write_kiosk_xinit_script(
+        "/usr/bin/chromium-browser", str(tmp_path / "p1"), "http://127.0.0.1:8787/player", "3",
+        rotation="normal", resolution="1920x1080", script_path=str(tmp_path / "k1.sh"),
+    )
+    txt1 = Path(s1).read_text("utf-8")
+    assert "REQ_MODE=1920x1080" in txt1
+    assert "--rate 60" in txt1
+
+    # Default / auto-1080p caps 4K TVs at 1920x1080@60
+    s2 = mod._write_kiosk_xinit_script(
+        "/usr/bin/chromium-browser", str(tmp_path / "p2"), "http://127.0.0.1:8787/player", "3",
+        rotation="", resolution="", script_path=str(tmp_path / "k2.sh"),
+    )
+    txt2 = Path(s2).read_text("utf-8")
+    assert '"$cur_w" -gt 1920' in txt2
+    assert "--mode 1920x1080 --rate 60" in txt2
+
+    # Explicit 3840x2160 honored
+    s3 = mod._write_kiosk_xinit_script(
+        "/usr/bin/chromium-browser", str(tmp_path / "p3"), "http://127.0.0.1:8787/player", "3",
+        rotation="normal", resolution="3840x2160", script_path=str(tmp_path / "k3.sh"),
+    )
+    assert "REQ_MODE=3840x2160" in Path(s3).read_text("utf-8")
+
+    # Fleet set_display persists resolution & dispatches set_watchdog
+    assert "d['resolution'] =" in fleet.REMOTE_EXEC
+    assert '"set_display", "set_watchdog"' in fleet.REMOTE_EXEC
 
 
 

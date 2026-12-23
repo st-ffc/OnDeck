@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.4.1"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 UPDATE_SIGNING_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
@@ -770,6 +770,19 @@ class HardwareVideoPlayer(object):
 
     def _detect_dimensions(self):
         try:
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", str(self.cfg.get("display") or ":0"))
+            out = subprocess.check_output(["xrandr", "--current"], env=env, stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
+            m = re.search(r"current\s+(\d{3,4})\s*x\s*(\d{3,4})", out)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+        except Exception:
+            pass
+        cfg_res = str(self.cfg.get("resolution") or "").strip().lower()
+        m_cfg = re.match(r"^(\d{3,4})x(\d{3,4})$", cfg_res)
+        if m_cfg:
+            return int(m_cfg.group(1)), int(m_cfg.group(2))
+        try:
             out = subprocess.check_output(["tvservice", "-s"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
             m = re.search(r"(\d{3,4})x(\d{3,4})", out)
             if m:
@@ -885,6 +898,7 @@ class HardwareVideoPlayer(object):
         self._kill_proc_group(prev_proc)
 
         effective_mute = bool(self.cfg.get("mute_audio", True)) or bool(mute)
+        self.width, self.height = self._detect_dimensions()
         cmd = self.build_command(fp, fit=fit, mute=effective_mute, loop=bool(loop), duration=dur)
         try:
             proc = subprocess.Popen(
@@ -2217,33 +2231,70 @@ def _clear_chromium_singletons(profile_dir):
             pass
 
 
-def _write_kiosk_xinit_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222, script_path=None):
+def _write_kiosk_xinit_script(chromium, profile_dir, player_url, vt_num, rotation="", resolution="", cdp_port=9222, script_path=None):
     os.makedirs(profile_dir, exist_ok=True)
     xdg_cache = os.path.join(profile_dir, "xdg-cache")
     xdg_config = os.path.join(profile_dir, "xdg-config")
     os.makedirs(xdg_cache, exist_ok=True)
     os.makedirs(xdg_config, exist_ok=True)
 
+    res = (resolution or "").strip().lower()
+    m_res = re.match(r"^(\d{3,4})x(\d{3,4})$", res)
+    explicit_mode = m_res.group(0) if m_res else ""
+    auto_4k = (res == "auto-4k")
+
+    if explicit_mode:
+        mode_block = """REQ_MODE=%s
+apply_mode() {
+  local out="$1" rot="$2"
+  local rot_arg=()
+  if [[ -n "$rot" ]]; then rot_arg=(--rotate "$rot"); fi
+  xrandr --output "$out" --primary --mode "$REQ_MODE" --rate 60 "${rot_arg[@]}" 2>/dev/null || \\
+    xrandr --output "$out" --primary --mode "$REQ_MODE" "${rot_arg[@]}" 2>/dev/null || \\
+    xrandr --output "$out" --primary --auto "${rot_arg[@]}" 2>/dev/null || true
+}""" % shlex.quote(explicit_mode)
+    elif auto_4k:
+        mode_block = """apply_mode() {
+  local out="$1" rot="$2"
+  local rot_arg=()
+  if [[ -n "$rot" ]]; then rot_arg=(--rotate "$rot"); fi
+  xrandr --output "$out" --primary --auto "${rot_arg[@]}" 2>/dev/null || true
+}"""
+    else:
+        # Default / auto-1080p: cap 4K TVs at smooth 1920x1080@60Hz unless explicitly set to 3840x2160 or auto-4k
+        mode_block = """apply_mode() {
+  local out="$1" rot="$2"
+  local rot_arg=()
+  if [[ -n "$rot" ]]; then rot_arg=(--rotate "$rot"); fi
+  local cur_w=""
+  cur_w="$(xrandr 2>/dev/null | awk '/ connected/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+x[0-9]+\\+/){split($i,a,"x"); print a[1]; exit}}')"
+  if [[ -n "$cur_w" && "$cur_w" -gt 1920 ]] && xrandr 2>/dev/null | grep -qE '^ +1920x1080 '; then
+    xrandr --output "$out" --primary --mode 1920x1080 --rate 60 "${rot_arg[@]}" 2>/dev/null || \\
+      xrandr --output "$out" --primary --mode 1920x1080 "${rot_arg[@]}" 2>/dev/null || \\
+      xrandr --output "$out" --primary --auto "${rot_arg[@]}" 2>/dev/null || true
+  else
+    xrandr --output "$out" --primary --auto "${rot_arg[@]}" 2>/dev/null || true
+  fi
+}"""
+
     rot = (rotation or "").strip().lower()
     if rot in ("normal", "left", "right", "inverted"):
-        rotate_block = """OUT="$(xrandr 2>/dev/null | awk '/ connected/{print $1; exit}')"
+        rotate_block = """%s
+OUT="$(xrandr 2>/dev/null | awk '/ connected/{print $1; exit}')"
 if [[ -n "$OUT" ]]; then
-  xrandr --output "$OUT" --primary --auto --rotate %s 2>/dev/null || true
-fi""" % shlex.quote(rot)
+  apply_mode "$OUT" %s
+fi""" % (mode_block, shlex.quote(rot))
     else:
-        rotate_block = """# Preserve HDMI rotation configured by Yodeck (normal/left/right/inverted) and anchor primary output
+        rotate_block = """# Preserve HDMI rotation configured by Yodeck (normal/left/right/inverted) and honor configured resolution
+%s
 OUT="$(xrandr 2>/dev/null | awk '/ connected/{print $1; exit}')"
 ROT=""
 if [[ -f /root/.fix_mode.sh ]]; then
   ROT="$(grep -oE -- '--rotate[[:space:]]+(normal|left|right|inverted)' /root/.fix_mode.sh 2>/dev/null | head -n1 | awk '{print $2}')"
 fi
 if [[ -n "$OUT" ]]; then
-  if [[ -n "$ROT" ]]; then
-    xrandr --output "$OUT" --primary --auto --rotate "$ROT" 2>/dev/null || true
-  else
-    xrandr --output "$OUT" --primary --auto 2>/dev/null || true
-  fi
-fi"""
+  apply_mode "$OUT" "$ROT"
+fi""" % mode_block
 
     if not script_path:
         script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "kiosk-xinit.sh")
@@ -2334,7 +2385,7 @@ def _resolve_cage_bin():
     return None
 
 
-def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotation="", cdp_port=9222, cage_bin="/usr/bin/cage", script_path=None):
+def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotation="", resolution="", cdp_port=9222, cage_bin="/usr/bin/cage", script_path=None):
     os.makedirs(profile_dir, exist_ok=True)
     xdg_cache = os.path.join(profile_dir, "xdg-cache")
     xdg_config = os.path.join(profile_dir, "xdg-config")
@@ -2349,10 +2400,18 @@ def _write_kiosk_wayland_script(chromium, profile_dir, player_url, vt_num, rotat
     }
     rot = (rotation or "").strip().lower()
     wl_transform = rot_map.get(rot, "normal")
+    res = (resolution or "").strip().lower()
+    m_res = re.match(r"^(\d{3,4})x(\d{3,4})$", res)
+    explicit_mode = m_res.group(0) if m_res else ""
 
     rotate_block = ""
-    if wl_transform != "normal":
-        rotate_block = """# Apply display rotation once Wayland socket is ready
+    if wl_transform != "normal" or explicit_mode:
+        wlr_args = ""
+        if explicit_mode:
+            wlr_args += " --mode " + shlex.quote(explicit_mode)
+        if wl_transform != "normal":
+            wlr_args += " --transform " + shlex.quote(wl_transform)
+        rotate_block = """# Apply display mode/rotation once Wayland socket is ready
 if command -v wlr-randr >/dev/null 2>&1; then
   (
     for _ in $(seq 1 30); do
@@ -2362,7 +2421,7 @@ if command -v wlr-randr >/dev/null 2>&1; then
         OUTS="$(WAYLAND_DISPLAY="$WLD" wlr-randr 2>/dev/null | awk '/^[^[:space:]]/{print $1}')"
         if [ -n "$OUTS" ]; then
           for OUT in $OUTS; do
-            WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT" --transform %s 2>/dev/null || true
+            WAYLAND_DISPLAY="$WLD" wlr-randr --output "$OUT"%s 2>/dev/null || true
           done
           break
         fi
@@ -2370,7 +2429,7 @@ if command -v wlr-randr >/dev/null 2>&1; then
       sleep 0.5
     done
   ) &
-fi""" % shlex.quote(wl_transform)
+fi""" % wlr_args
 
     seatd_line = ""
     if os.path.exists("/run/seatd.sock"):
@@ -2660,16 +2719,17 @@ class KioskController(object):
             _clear_saved_window_placement(profile_dir)
             _clear_chromium_singletons(profile_dir)
             sdir = self._script_dir()
+            resolution = str(self.cfg.get("resolution") or "").strip().lower()
             if use_wayland:
                 wl_script = _write_kiosk_wayland_script(
-                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port,
+                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, resolution=resolution, cdp_port=self.cdp_port,
                     cage_bin=cage_bin, script_path=os.path.join(sdir, "kiosk-wayland.sh"),
                 )
                 launch_cmd = ["/bin/bash", wl_script]
                 log.info("Starting kiosk (Wayland/cage): %s", launch_url)
             else:
                 xinit_script = _write_kiosk_xinit_script(
-                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, cdp_port=self.cdp_port,
+                    chromium, profile_dir, launch_url, vt_num, rotation=rotation, resolution=resolution, cdp_port=self.cdp_port,
                     script_path=os.path.join(sdir, "kiosk-xinit.sh"),
                 )
                 launch_cmd = [

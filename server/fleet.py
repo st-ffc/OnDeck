@@ -1287,6 +1287,7 @@ elif action == "device_action":
             "if os.path.isfile(p):\n"
             "    d = json.load(open(p))\n"
             + (f"    d['rotation'] = {rot!r}\n" if rot else "")
+            + (f"    d['resolution'] = {res!r}\n" if res else "")
             + "    open(p, 'w').write(json.dumps(d, indent=2))\n"
         )
         upd_b64 = base64.b64encode(upd_py.encode("utf-8")).decode("ascii")
@@ -1307,7 +1308,7 @@ elif action == "device_action":
         )
     else:
         ok, auth, out = False, "none", f"Unknown device command: {cname}"
-    if cname in ("reload_player", "reboot", "shutdown", "display_on", "display_off", "clear_cache", "set_volume", "set_display"):
+    if cname in ("reload_player", "reboot", "shutdown", "display_on", "display_off", "clear_cache", "set_volume", "set_display", "set_watchdog"):
         ok, auth, out = run_on_pi(ip, cmd, timeout=30)
 else:
     ok, auth, out = False, "none", f"Unknown action: {action}"
