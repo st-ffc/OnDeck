@@ -1,0 +1,13 @@
+{
+  "algorithm": "ecdsa-sha256",
+  "files": {
+    "agent.py": {
+      "sha256": "d217a8b9b021f4a22bd755b89971c77bf602593c18cf8e78aadb272a84f16dd1",
+      "sig_b64": "MEUCIEsmTy5WfZFi0drLSE/vKOryP6vTgqX4cOriw2Mp7auqAiEAhvUgG2WKS4jSti3qXIjNjflWBLh5p0fkMKSO07kbBuw="
+    },
+    "ondeck-switch": {
+      "sha256": "a36d02e1e82badf0934600b7ff97bf188c2ea4348e5dbcc754e569f0d9ac84b8",
+      "sig_b64": "MEUCIEA10JgFs3oXgYlZVSxPwBg4nMcDPQk+38PJV/kkeIH1AiEAn0kC+TQnnLDFGcydyFiLS5tSx8ZzqvfUryWA5XPIJNc="
+    }
+  }
+}

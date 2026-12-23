@@ -678,11 +678,26 @@
     if (onMount) onMount(document.getElementById("modal-body"), ft);
   }
 
+  function teardownMediaIn(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    root.querySelectorAll("iframe").forEach((fr) => {
+      try { fr.src = "about:blank"; } catch {}
+      try { if (typeof fr.remove === "function") fr.remove(); } catch {}
+    });
+    root.querySelectorAll("video, audio").forEach((el) => {
+      try { if (typeof el.pause === "function") el.pause(); } catch {}
+      try { if (typeof el.removeAttribute === "function") el.removeAttribute("src"); } catch {}
+      try { if (typeof el.load === "function") el.load(); } catch {}
+    });
+  }
+
   function closeModal() {
     const bd = document.getElementById("modal-backdrop");
     if (bd.classList.contains("hidden") && !_modalOnClose) return;
     bd.classList.add("hidden");
-    document.getElementById("modal-body").innerHTML = "";
+    const bodyEl = document.getElementById("modal-body");
+    teardownMediaIn(bodyEl);
+    bodyEl.innerHTML = "";
     const ft = document.getElementById("modal-footer");
     ft.innerHTML = "";
     ft.classList.add("hidden");
@@ -903,8 +918,93 @@
     return Boolean(state.user);
   }
 
+  const VALID_VIEWS = new Set(["dashboard", "screens", "media", "playlists", "layouts", "schedules", "alerts", "activity"]);
+
+  function serializeRouteHash() {
+    const v = VALID_VIEWS.has(state.view) ? state.view : "dashboard";
+    if (v === "screens" && state.selectedScreenId) {
+      const q = (state.screenTab && state.screenTab !== "basic") ? `?tab=${encodeURIComponent(state.screenTab)}` : "";
+      return `#screens/${encodeURIComponent(state.selectedScreenId)}${q}`;
+    }
+    if (v === "media") {
+      if (state.editingMediaId) {
+        const q = (state.mediaTab && state.mediaTab !== "basic") ? `?tab=${encodeURIComponent(state.mediaTab)}` : "";
+        return `#media/${encodeURIComponent(state.editingMediaId)}${q}`;
+      }
+      const q = state.mediaType ? `?type=${encodeURIComponent(state.mediaType)}` : "";
+      return `#media${q}`;
+    }
+    if (v === "playlists" && state.editingPlaylistId) {
+      return `#playlists/${encodeURIComponent(state.editingPlaylistId)}`;
+    }
+    if (v === "layouts" && state.editingShowId) {
+      return `#layouts/${encodeURIComponent(state.editingShowId)}`;
+    }
+    if (v === "schedules") {
+      if (state.scheduleNamedId) return `#schedules/named/${encodeURIComponent(state.scheduleNamedId)}`;
+      if (state.scheduleScreenId) return `#schedules/screen/${encodeURIComponent(state.scheduleScreenId)}`;
+    }
+    if (v === "alerts" && state.alertsTab && state.alertsTab !== "alerts") {
+      return `#alerts?tab=${encodeURIComponent(state.alertsTab)}`;
+    }
+    return `#${v}`;
+  }
+
+  function parseRouteHash(rawHash) {
+    const raw = String(rawHash || "").replace(/^#\/?/, "").trim();
+    if (!raw) return null;
+    const qIdx = raw.indexOf("?");
+    const pathPart = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    const queryPart = qIdx >= 0 ? raw.slice(qIdx + 1) : "";
+    const parts = pathPart.split("/").filter(Boolean).map(p => {
+      try { return decodeURIComponent(p); } catch { return p; }
+    });
+    const view = (parts[0] || "").toLowerCase();
+    if (!VALID_VIEWS.has(view)) return null;
+    const qp = new URLSearchParams(queryPart);
+    const opts = {};
+    if (view === "screens" && parts[1]) {
+      opts.selectedScreenId = parts[1];
+      if (qp.get("tab")) opts.screenTab = qp.get("tab");
+    } else if (view === "media") {
+      if (parts[1]) {
+        opts.editingMediaId = parts[1];
+        if (qp.get("tab")) opts.mediaTab = qp.get("tab");
+      } else if (qp.get("type") !== null) {
+        opts.mediaType = qp.get("type") || "";
+      }
+    } else if (view === "playlists" && parts[1]) {
+      opts.editingPlaylistId = parts[1];
+    } else if (view === "layouts" && parts[1]) {
+      opts.editingShowId = parts[1];
+    } else if (view === "schedules") {
+      if (parts[1] === "named" && parts[2]) opts.scheduleNamedId = parts[2];
+      else if (parts[1] === "screen" && parts[2]) opts.scheduleScreenId = parts[2];
+      else opts.resetSchedule = true;
+    } else if (view === "alerts" && qp.get("tab")) {
+      opts.alertsTab = qp.get("tab");
+    }
+    return { view, opts };
+  }
+
+  function syncUrlHash(replace = false) {
+    const desired = serializeRouteHash();
+    try {
+      if (window.location.hash === desired) return;
+      if (replace && history && typeof history.replaceState === "function") {
+        history.replaceState(null, "", desired);
+      } else if (history && typeof history.pushState === "function") {
+        history.pushState(null, "", desired);
+      } else {
+        window.location.hash = desired;
+      }
+    } catch {}
+  }
+
   function navigate(view, opts = {}) {
     if (view === "alerts" && !isMIS()) view = "dashboard";
+    const prevView = state.view;
+    const prevScreenId = state.selectedScreenId;
     state.view = view;
     if (opts.screenStatusFilter !== undefined) state.screenStatusFilter = opts.screenStatusFilter;
     if (opts.globalGroup !== undefined) state.globalGroup = opts.globalGroup;
@@ -980,9 +1080,19 @@
     document.querySelectorAll(".nav-sub-item").forEach(btn => {
       btn.classList.toggle("active", view === "media" && btn.dataset.mediaType === state.mediaType);
     });
-    document.querySelectorAll(".view").forEach(sec => sec.classList.remove("active"));
+    document.querySelectorAll(".view").forEach(sec => {
+      if (sec.id !== `view-${view}`) {
+        teardownMediaIn(sec);
+        sec.classList.remove("active");
+        sec.innerHTML = "";
+      }
+    });
+    if (view === "screens" && (prevView !== "screens" || prevScreenId !== state.selectedScreenId)) {
+      teardownMediaIn(document.getElementById("view-screens"));
+    }
     const target = document.getElementById(`view-${view}`);
     if (target) target.classList.add("active");
+    if (!opts.skipHash) syncUrlHash(Boolean(opts.replaceHash));
     updateChrome();
     renderActiveView();
   }
@@ -1157,6 +1267,7 @@
     api,
     openModal,
     closeModal,
+    teardownMediaIn,
     confirmModal,
     closeAllActionMenus,
     clearScreenScreenshot,
@@ -1164,6 +1275,9 @@
     loadAll,
     updateChrome,
     navigate,
+    parseRouteHash,
+    serializeRouteHash,
+    syncUrlHash,
     renderActiveView,
     openPreviewModal,
     openPushConfirmModal,
@@ -1275,8 +1389,43 @@
     }
   }, 30000);
 
+  function applyRouteFromHash() {
+    const parsed = parseRouteHash(window.location.hash);
+    if (!parsed) return false;
+    const opts = { ...parsed.opts, skipHash: true };
+    if (parsed.view === "screens" && opts.selectedScreenId && !state.screens.some(s => String(s.id) === String(opts.selectedScreenId))) {
+      delete opts.selectedScreenId;
+      delete opts.screenTab;
+    } else if (parsed.view === "media" && opts.editingMediaId && !state.media.some(m => String(m.id) === String(opts.editingMediaId))) {
+      delete opts.editingMediaId;
+      delete opts.mediaTab;
+    } else if (parsed.view === "playlists" && opts.editingPlaylistId && !state.playlists.some(p => String(p.id) === String(opts.editingPlaylistId))) {
+      delete opts.editingPlaylistId;
+    } else if (parsed.view === "layouts" && opts.editingShowId && !state.shows.some(s => String(s.id) === String(opts.editingShowId))) {
+      delete opts.editingShowId;
+    } else if (parsed.view === "schedules") {
+      if (opts.scheduleNamedId && !(state.namedSchedules || []).some(s => String(s.id) === String(opts.scheduleNamedId))) {
+        delete opts.scheduleNamedId;
+      }
+      if (opts.scheduleScreenId && !state.screens.some(s => String(s.id) === String(opts.scheduleScreenId))) {
+        delete opts.scheduleScreenId;
+      }
+    }
+    navigate(parsed.view, opts);
+    return true;
+  }
+
+  window.addEventListener("popstate", () => { if (state.user) applyRouteFromHash(); });
+  window.addEventListener("hashchange", () => { if (state.user) applyRouteFromHash(); });
+
   initAuth()
-    .then(ok => ok && loadAll())
+    .then(async (ok) => {
+      if (!ok) return;
+      await loadAll();
+      if (!applyRouteFromHash()) {
+        syncUrlHash(true);
+      }
+    })
     .catch(err => {
       toast(`Failed to load dashboard: ${err.message}`, "err");
       document.getElementById("server-dot").className = "status-dot dot-red";

@@ -792,7 +792,7 @@ def test_fleet_control_endpoints_rbac_and_lifecycle(seeded_env, monkeypatch):
     assert client.post(f"/api/screens/{sid}/switch-mode", json={"mode": "bogus"}, cookies=mis).status_code == 422
 
     # Mock remote jump-box actions
-    def fake_run(ip, action, *, screen_id="", mode="", activate=False, server_url=""):
+    def fake_run(ip, action, *, screen_id="", mode="", activate=False, server_url="", device_token=""):
         if action == "status":
             return {
                 "ip": ip, "ok": True, "auth": "root_key",
@@ -1201,25 +1201,26 @@ def test_agent_self_updater_verify_reject_and_atomic_swap(tmp_path):
         "server_url": "http://127.0.0.1:9",
         "cache_dir": str(cache_dir),
         "auto_update": True,
+        "allow_unsigned_updates": True,
     }
     upd = mod.SelfUpdater(cfg, agent_path=str(local_agent), switch_path=str(local_switch), jitter=False)
 
     # 1. Matching SHA -> no-op
     orig_sha = hashlib.sha256(orig_agent).hexdigest()
     sw_sha = hashlib.sha256(orig_switch).hexdigest()
-    assert upd.check_and_apply({"agent_sha256": orig_sha, "switch_sha256": sw_sha}) is False
+    assert upd.check_and_apply({"agent_sha256": orig_sha, "switch_sha256": sw_sha, "agent_sig_b64": ""}) is False
 
     # 2. Mismatched download SHA -> rejected, original untouched
     bad_expected = hashlib.sha256(b"different").hexdigest()
     upd._download_file = lambda fn, dest: Path(dest).write_bytes(b"def main():\n    return 'tampered'\n")
-    assert upd.check_and_apply({"agent_sha256": bad_expected, "switch_sha256": sw_sha}) is False
+    assert upd.check_and_apply({"agent_sha256": bad_expected, "switch_sha256": sw_sha, "agent_sig_b64": ""}) is False
     assert local_agent.read_bytes() == orig_agent
 
     # 3. Invalid Python syntax (even with matching SHA) -> rejected, original untouched
     broken_code = b"def main(:\n    broken syntax\n"
     broken_sha = hashlib.sha256(broken_code).hexdigest()
     upd._download_file = lambda fn, dest: Path(dest).write_bytes(broken_code)
-    assert upd.check_and_apply({"agent_sha256": broken_sha, "switch_sha256": sw_sha}) is False
+    assert upd.check_and_apply({"agent_sha256": broken_sha, "switch_sha256": sw_sha, "agent_sig_b64": ""}) is False
     assert local_agent.read_bytes() == orig_agent
 
     # 4. Valid update -> atomically swaps, writes .bak, updates switch, returns True
@@ -1228,7 +1229,7 @@ def test_agent_self_updater_verify_reject_and_atomic_swap(tmp_path):
     new_switch = b"#!/usr/bin/env bash\necho v2\n"
     new_switch_sha = hashlib.sha256(new_switch).hexdigest()
     upd._download_file = lambda fn, dest: Path(dest).write_bytes(new_agent if fn == "agent.py" else new_switch)
-    assert upd.check_and_apply({"agent_sha256": new_agent_sha, "switch_sha256": new_switch_sha, "version": "1.2.0"}) is True
+    assert upd.check_and_apply({"agent_sha256": new_agent_sha, "switch_sha256": new_switch_sha, "agent_sig_b64": "", "switch_sig_b64": "", "version": "1.2.0"}) is True
     assert local_agent.read_bytes() == new_agent
     assert (tmp_path / "agent.py.bak").read_bytes() == orig_agent
     assert local_switch.read_bytes() == new_switch
@@ -1917,7 +1918,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.2"
+    assert mod.AGENT_VERSION == "1.3.3"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1950,7 +1951,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.2"
+    assert mod.AGENT_VERSION == "1.3.3"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -2085,7 +2086,15 @@ def test_code_review_security_and_crud_fixes(seeded_env, monkeypatch, tmp_path):
     upd_http = mod.SelfUpdater({"server_url": "http://198.51.100.5:8080", "cache_dir": str(tmp_path), "auto_update": True}, agent_path=str(ag_file), jitter=False)
     assert upd_http._updates_transport_allowed() is False
     assert upd_http.check_and_apply({"agent_sha256": "deadbeef"}) is False
-    # 3 consecutive fast boots triggers rollback to .bak
+    # Without pending_sha (normal restarts), 3 restarts must NOT roll back
+    assert upd_http.record_boot_and_check_rollback() is False
+    assert upd_http.record_boot_and_check_rollback() is False
+    assert upd_http.record_boot_and_check_rollback() is False
+    assert "broken" in ag_file.read_text()
+    # With pending_sha matching local_agent_sha (fresh update), 3 fast crashes roll back to .bak
+    (tmp_path / "boot_health.json").write_text(
+        json.dumps({"pending_sha": upd_http.local_agent_sha, "crash_count": 0, "ts": 0})
+    )
     assert upd_http.record_boot_and_check_rollback() is False
     assert upd_http.record_boot_and_check_rollback() is False
     assert upd_http.record_boot_and_check_rollback() is True
@@ -2414,7 +2423,7 @@ def test_player_canvas_does_not_flex_shrink_on_4k_layouts():
 
     canvas_block = player_html.split("#canvas {", 1)[1].split("}", 1)[0]
     assert "flex: none;" in canvas_block or "flex-shrink: 0" in canvas_block
-    assert "/static/player.js?v=11" in player_html
+    assert "/static/player.js?v=12" in player_html
 
     scale_block = player_js.split("function applyCanvasScaling(show) {", 1)[1].split("function playPlaylistRegion", 1)[0]
     assert 'canvas.style.flex = "none";' in scale_block
@@ -2924,6 +2933,295 @@ def test_named_schedules_crud_and_resolution(seeded_env):
 
     # Restore original default_show_id to keep fixture tidy
     client.patch(f"/api/screens/{screen_id}", json={"default_show_id": orig_default}, cookies=mis)
+
+
+def test_security_hardening_five_fixes(seeded_env, monkeypatch, tmp_path):
+    import base64
+    import hashlib
+    import importlib.util
+    from server import config, fleet, ws_hub
+
+    # 1. Verify fleet.py sudo -S stdin fix, strict known_hosts, and password fallback gating
+    src = fleet.REMOTE_EXEC
+    assert "inner_cmd = f\"({cmd}) < {shlex.quote(tmp_in)}\"" in src
+    assert "sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)} < {shlex.quote(tmp_in)}" not in src
+    assert "if not allow_password_fallback:" in src
+    assert "StrictHostKeyChecking=yes" in src
+    assert "RejectPolicy()" in src
+
+    # Fail closed if ONDECK_SSH_KNOWN_HOSTS points to a missing file
+    monkeypatch.setattr(config, "SSH_KNOWN_HOSTS", str(tmp_path / "does_not_exist_kh"))
+    monkeypatch.setattr(config, "JUMP_HOST", "jump@192.0.2.1")
+    res_kh = fleet.get_player_status("192.0.2.50")
+    assert res_kh["ok"] is False and res_kh["auth"] == "host_key_missing"
+
+    # 2. Verify ECDSA P-256 update signature enforcement in SelfUpdater
+    priv = tmp_path / "ec_priv.pem"
+    pub = tmp_path / "ec_pub.pem"
+    subprocess.check_call(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.check_call(
+        ["openssl", "ec", "-in", str(priv), "-pubout", "-out", str(pub)],
+        stderr=subprocess.DEVNULL,
+    )
+    pub_pem = pub.read_text(encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("ondeck_agent_sig", str(ROOT_DIR / "player" / "agent.py"))
+    agent_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent_mod)
+
+    ag_file = tmp_path / "agent.py"
+    ag_file.write_text("AGENT_VERSION = '1.0.0'\ndef main():\n    pass\n", encoding="utf-8")
+    new_file = tmp_path / "new_agent.py"
+    new_bytes = b"AGENT_VERSION = '9.9.9'\ndef main():\n    return 42\n"
+    new_file.write_bytes(new_bytes)
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+    sig_bin = tmp_path / "new_agent.sig"
+    subprocess.check_call(
+        ["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(new_file)],
+        stderr=subprocess.DEVNULL,
+    )
+    sig_b64 = base64.b64encode(sig_bin.read_bytes()).decode("ascii")
+
+    upd = agent_mod.SelfUpdater(
+        {
+            "server_url": "https://ondeck.example.test",
+            "cache_dir": str(tmp_path / "cache"),
+            "auto_update": True,
+            "update_signing_pubkey_pem": pub_pem,
+        },
+        agent_path=str(ag_file),
+        jitter=False,
+    )
+    def _fake_download(filename, dest_tmp):
+        Path(dest_tmp).write_bytes(new_bytes)
+    upd._download_file = _fake_download
+
+    # Missing signature fails closed
+    assert upd._update_agent(new_sha, "9.9.9", "") is False
+    assert b"9.9.9" not in ag_file.read_bytes()
+    upd.failed_hashes.clear()
+
+    # Tampered signature fails closed
+    bad_sig = base64.b64encode(bytes([b ^ 0xFF for b in sig_bin.read_bytes()[:4]]) + sig_bin.read_bytes()[4:]).decode("ascii")
+    assert upd._update_agent(new_sha, "9.9.9", bad_sig) is False
+    assert b"9.9.9" not in ag_file.read_bytes()
+    upd.failed_hashes.clear()
+
+    # Valid signature succeeds and arms pending_sha for post-update rollback
+    assert upd._update_agent(new_sha, "9.9.9", sig_b64) is True
+    assert ag_file.read_bytes() == new_bytes
+    boot_data = json.loads((tmp_path / "cache" / "boot_health.json").read_text(encoding="utf-8"))
+    assert boot_data["pending_sha"] == new_sha
+    assert boot_data["crash_count"] == 0
+
+    # 3. Verify REQUIRE_PLAYER_TOKEN enforcement + isolated admin preview WS
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    screens = client.get("/api/screens", cookies=mis).json()
+    sc_id = screens[0]["id"]
+    raw_tok = "tok-" + ("a" * 40)
+    tok_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+
+    conn = db.get_conn()
+    try:
+        conn.execute("UPDATE screens SET device_token_hash = ?, status = 'offline' WHERE id = ?", (tok_hash, sc_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(config, "REQUIRE_PLAYER_TOKEN", True)
+
+    # Unauthenticated manifest/heartbeat rejected
+    assert client.get(f"/api/player/{sc_id}/manifest").status_code == 401
+    assert client.post(f"/api/player/{sc_id}/heartbeat", json={"player_mode": "ondeck"}).status_code == 401
+
+    # Valid device_token succeeds
+    assert client.get(f"/api/player/{sc_id}/manifest", headers={"X-OnDeck-Device-Token": raw_tok}).status_code == 200
+    assert client.post(f"/api/player/{sc_id}/heartbeat", json={"player_mode": "ondeck"}, headers={"X-OnDeck-Device-Token": raw_tok}).status_code == 200
+
+    # Admin session cookie can still preview manifest
+    assert client.get(f"/api/player/{sc_id}/manifest", cookies=mis).status_code == 200
+
+    # Reset screen offline to prove preview WS never flips status online or steals real player slots
+    conn = db.get_conn()
+    try:
+        conn.execute("UPDATE screens SET status = 'offline' WHERE id = ?", (sc_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Unauthenticated WS rejected
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/ws/player/{sc_id}") as ws:
+            ws.receive_text()
+
+    # Preview WS with admin cookie connects, does NOT mark screen online, does NOT occupy real slots
+    with client.websocket_connect(f"/ws/player/{sc_id}?preview=1", cookies=mis) as pws:
+        msg = json.loads(pws.receive_text())
+        assert msg["type"] == "connected" and msg["preview"] is True
+        assert ws_hub.hub.is_connected(sc_id) is False
+        conn = db.get_conn()
+        try:
+            assert conn.execute("SELECT status FROM screens WHERE id = ?", (sc_id,)).fetchone()["status"] == "offline"
+        finally:
+            conn.close()
+
+    # Real player WS with valid token connects and IS tracked by hub
+    with client.websocket_connect(f"/ws/player/{sc_id}?token={raw_tok}") as rws:
+        msg = json.loads(rws.receive_text())
+        assert msg["type"] == "connected" and msg["preview"] is False
+        assert ws_hub.hub.is_connected(sc_id) is True
+
+    # Release meta exposes signature fields once signed
+    meta = client.get("/api/player/agent/meta").json()
+    assert meta["version"] == "1.3.3"
+    assert meta["sig_alg"] == "ecdsa-sha256"
+    assert meta["agent_sig_b64"]
+    assert meta["switch_sig_b64"]
+
+
+def test_frontend_media_teardown_and_hash_persistence():
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const files = [
+  "server/static/core.js",
+  "server/static/views-dashboard.js",
+  "server/static/views-screens.js",
+  "server/static/views-content.js",
+  "server/static/views-layout-editor.js",
+  "server/static/views-schedules-alerts.js",
+];
+
+const html = fs.readFileSync("server/static/index.html", "utf8");
+const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+
+function makeEl(id = "") {
+  return {
+    id, innerHTML: "", textContent: "", value: "", checked: false, disabled: false,
+    style: {}, dataset: {}, className: "", children: [], _iframes: [], _media: [],
+    classList: {
+      _set: new Set(),
+      add(...c) { c.forEach(x => this._set.add(x)); },
+      remove(...c) { c.forEach(x => this._set.delete(x)); },
+      toggle(c, force) {
+        if (force === undefined) this._set.has(c) ? this._set.delete(c) : this._set.add(c);
+        else if (force) this._set.add(c);
+        else this._set.delete(c);
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    addEventListener() {}, removeEventListener() {},
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    querySelector(sel) { return makeEl(sel); },
+    querySelectorAll(sel) {
+      if (sel === "iframe") return this._iframes;
+      if (sel === "video, audio") return this._media;
+      return [];
+    },
+    closest() { return null; }, focus() {}, click() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; },
+    play() { return Promise.resolve(); }, pause() {}, load() {},
+  };
+}
+
+const elMap = new Map();
+for (const id of ids) elMap.set(id, makeEl(id));
+const viewEls = ["dashboard","screens","media","playlists","layouts","schedules","alerts","activity"].map(v => elMap.get(`view-${v}`));
+
+const pushed = [];
+const mockApi = {
+  "/api/auth/me": { auth_enabled: true, user: { username: "admin", display_name: "Admin", role: "mis" } },
+  "/api/health": { status: "ok", timezone: "America/Los_Angeles", active_alert: false, dirty: false },
+  "/api/screens": [{ id: "1", name: "Screen 1", ip: "192.0.2.10", status: "online", player_mode: "ondeck", groups: ["lobby"], resolution: "1920x1080", orientation: "landscape" }],
+  "/api/groups": [{ id: 1, key: "lobby", name: "Lobby", screen_ids: ["1"] }],
+  "/api/playlists": [],
+  "/api/shows": [],
+  "/api/media": [],
+  "/api/named-schedules": [],
+  "/api/schedules": [],
+  "/api/alerts": [],
+  "/api/activities?limit=200": [],
+  "/api/provision/defaults": { server_url: "https://example.test", timezone: "America/Los_Angeles" },
+};
+
+const ctx = {
+  console,
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  addEventListener: () => {}, removeEventListener: () => {},
+  URL, URLSearchParams, Date, Math, JSON, Array, Object, String, Number, Boolean, RegExp, Error, Promise, Map, Set,
+  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+  location: { href: "https://example.test/#screens/1?tab=network", origin: "https://example.test", pathname: "/", search: "", hash: "#screens/1?tab=network", replace() {}, reload() {} },
+  history: {
+    replaceState(_s, _t, u) { ctx.location.hash = String(u); pushed.push(["replace", String(u)]); },
+    pushState(_s, _t, u) { ctx.location.hash = String(u); pushed.push(["push", String(u)]); },
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  fetch: async (url) => {
+    const data = Object.prototype.hasOwnProperty.call(mockApi, url) ? mockApi[url] : {};
+    const bodyText = JSON.stringify(data);
+    return { ok: true, status: 200, json: async () => data, text: async () => bodyText, headers: { get: () => "application/json" } };
+  },
+  alert: () => {}, confirm: () => true, prompt: () => "",
+  CustomEvent: class CustomEvent {}, Event: class Event {}, FormData: class FormData { append() {} }, Blob: class Blob {},
+  DOMParser: class DOMParser { parseFromString() { return { body: makeEl("body") }; } },
+  document: {
+    getElementById: (id) => elMap.get(id) || null,
+    querySelector: (sel) => (sel.startsWith("#") ? elMap.get(sel.slice(1)) || null : null),
+    querySelectorAll: (sel) => (sel === ".view" ? viewEls : []),
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (t) => ({ textContent: t }),
+    addEventListener: () => {}, removeEventListener: () => {},
+    body: makeEl("body"), documentElement: makeEl("html"), title: "OnDeck", activeElement: null,
+  },
+};
+ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
+vm.createContext(ctx);
+for (const f of files) vm.runInContext(fs.readFileSync(f, "utf8"), ctx, { filename: f });
+
+const O = ctx.window.OnDeck;
+(async () => {
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  // 1. Hash persisted on refresh restored screen detail + network tab
+  assert.strictEqual(O.state.view, "screens");
+  assert.strictEqual(O.state.selectedScreenId, "1");
+  assert.strictEqual(O.state.screenTab, "network");
+
+  // 2. Teardown kills iframe & video audio when navigating away from screens
+  const vs = elMap.get("view-screens");
+  let removed = false, paused = false, loaded = false;
+  const fakeIframe = { src: "/player/1?preview=1", remove() { removed = true; } };
+  const fakeVideo = { pause() { paused = true; }, removeAttribute() {}, load() { loaded = true; } };
+  vs._iframes = [fakeIframe];
+  vs._media = [fakeVideo];
+
+  O.navigate("dashboard");
+  assert.strictEqual(fakeIframe.src, "about:blank");
+  assert.strictEqual(removed, true);
+  assert.strictEqual(paused, true);
+  assert.strictEqual(loaded, true);
+  assert.strictEqual(vs.innerHTML, "");
+  assert.strictEqual(ctx.location.hash, "#dashboard");
+  assert(pushed.some(([m, u]) => m === "push" && u === "#dashboard"));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(["node", "-e", script], cwd=str(ROOT_DIR), capture_output=True, text=True)
+    assert proc.returncode == 0, f"Frontend teardown/hash test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
 
 
 

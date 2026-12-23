@@ -1125,7 +1125,7 @@
     el.querySelector("#sd-cancel-btn").addEventListener("click", leaveDetail);
     el.querySelector("#sd-save-btn").addEventListener("click", () => saveScreen(false));
     el.querySelector("#sd-save-push-btn").addEventListener("click", () => saveScreen(true));
-    el.querySelectorAll("[data-sd-tab]").forEach(b => b.addEventListener("click", () => { state.screenTab = b.dataset.sdTab; renderScreenDetail(el); }));
+    el.querySelectorAll("[data-sd-tab]").forEach(b => b.addEventListener("click", () => { state.screenTab = b.dataset.sdTab; O.syncUrlHash && O.syncUrlHash(true); renderScreenDetail(el); }));
     wireMenuToggles(el);
 
     const markDirty = () => { state.screenDirty = true; };
@@ -1142,9 +1142,9 @@
     el.querySelector("#sd-preview-btn").addEventListener("click", () => O.openPreviewModal(sc.id));
     const rpBtn = el.querySelector("#sd-reprov-btn"); if (rpBtn) rpBtn.addEventListener("click", () => openProvisionModal(sc.id));
     const smBtn = el.querySelector("#sd-switch-modal-btn"); if (smBtn) smBtn.addEventListener("click", () => openPlayerControlModal(sc.id));
-    const tbBtn = el.querySelector("#sd-troubleshoot-btn"); if (tbBtn) tbBtn.addEventListener("click", () => { state.screenTab = "status"; renderScreenDetail(el); if (hasIp) fetchScreenDeviceInfo(sc); });
+    const tbBtn = el.querySelector("#sd-troubleshoot-btn"); if (tbBtn) tbBtn.addEventListener("click", () => { state.screenTab = "status"; O.syncUrlHash && O.syncUrlHash(true); renderScreenDetail(el); if (hasIp) fetchScreenDeviceInfo(sc); });
     const psBtn = el.querySelector("#sd-prev-sim"); if (psBtn) psBtn.addEventListener("click", () => { state.screenPreviewMode = "sim"; renderScreenDetail(el); });
-    const plBtn = el.querySelector("#sd-prev-live"); if (plBtn) plBtn.addEventListener("click", () => { state.screenPreviewMode = "live"; if (!state.screenScreenshotUrl && !state.screenScreenshotLoading) captureScreenScreenshot(sc); else renderScreenDetail(el); });
+    const plBtn = el.querySelector("#sd-prev-live"); if (plBtn) plBtn.addEventListener("click", () => { state.screenPreviewMode = "live"; O.teardownMediaIn && O.teardownMediaIn(el); if (!state.screenScreenshotUrl && !state.screenScreenshotLoading) captureScreenScreenshot(sc); else renderScreenDetail(el); });
     const capBtn = el.querySelector("#sd-capture-btn"); if (capBtn) capBtn.addEventListener("click", () => captureScreenScreenshot(sc));
 
     el.querySelectorAll("[data-sd-act]").forEach(item => item.addEventListener("click", async () => {

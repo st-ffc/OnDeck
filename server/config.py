@@ -108,6 +108,7 @@ PUBLIC_URL = (os.environ.get("ONDECK_PUBLIC_URL") or "http://localhost:8080").st
 JUMP_HOST = (os.environ.get("ONDECK_JUMP_HOST") or "").strip()
 SSH_KEY_PATH = (os.environ.get("ONDECK_SSH_KEY_PATH") or "/etc/ondeck/ssh/id_rsa").strip()
 SSH_KNOWN_HOSTS = (os.environ.get("ONDECK_SSH_KNOWN_HOSTS") or "").strip()
+ALLOW_PASSWORD_FALLBACK = (os.environ.get("ONDECK_ALLOW_PASSWORD_FALLBACK") or "false").strip().lower() in ("1", "true", "yes")
 FLEET_SSH_TIMEOUT_SEC = max(10, _parse_int(os.environ.get("ONDECK_FLEET_SSH_TIMEOUT_SEC"), 90))
 
 # New Raspberry Pi SD card provisioning bundle defaults.

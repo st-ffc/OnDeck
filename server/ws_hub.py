@@ -11,12 +11,14 @@ from . import db
 
 MAX_TOTAL_CONNECTIONS = 500
 MAX_PER_SCREEN_CONNECTIONS = 8
+MAX_PER_SCREEN_PREVIEWS = 8
 SEND_TIMEOUT_SEC = 5.0
 
 
 class PlayerWSHub:
     def __init__(self) -> None:
         self._connections: Dict[str, Set[WebSocket]] = {}
+        self._previews: Dict[str, Set[WebSocket]] = {}
         self._lock = asyncio.Lock()
 
     async def can_accept(self, screen_id: str) -> bool:
@@ -40,6 +42,18 @@ class PlayerWSHub:
         await asyncio.to_thread(self._mark_screen_status, sid, "online")
         return True
 
+    async def connect_preview(self, screen_id: str, ws: WebSocket) -> bool:
+        sid = str(screen_id)
+        async with self._lock:
+            total = sum(len(s) for s in self._previews.values())
+            if total >= MAX_TOTAL_CONNECTIONS or len(self._previews.get(sid, set())) >= MAX_PER_SCREEN_PREVIEWS:
+                await ws.close(code=1008, reason="Preview connection limit reached")
+                return False
+        await ws.accept()
+        async with self._lock:
+            self._previews.setdefault(sid, set()).add(ws)
+        return True
+
     async def disconnect(self, screen_id: str, ws: WebSocket) -> None:
         sid = str(screen_id)
         became_empty = False
@@ -53,6 +67,15 @@ class PlayerWSHub:
         if became_empty:
             await asyncio.to_thread(self._mark_screen_status, sid, "offline")
 
+    async def disconnect_preview(self, screen_id: str, ws: WebSocket) -> None:
+        sid = str(screen_id)
+        async with self._lock:
+            conns = self._previews.get(sid)
+            if conns:
+                conns.discard(ws)
+                if not conns:
+                    self._previews.pop(sid, None)
+
     def connected_screen_ids(self) -> List[str]:
         return sorted(self._connections.keys())
 
@@ -61,34 +84,43 @@ class PlayerWSHub:
 
     async def broadcast(self, event: Dict[str, Any], target_screen_ids: Optional[Set[str]] = None) -> int:
         payload = json.dumps(event)
-        targets: List[tuple[str, WebSocket]] = []
+        targets: List[tuple[str, WebSocket, bool]] = []
         async with self._lock:
             for sid, conns in list(self._connections.items()):
                 if target_screen_ids is not None and sid not in target_screen_ids:
                     continue
                 for ws in list(conns):
-                    targets.append((sid, ws))
+                    targets.append((sid, ws, False))
+            for sid, conns in list(self._previews.items()):
+                if target_screen_ids is not None and sid not in target_screen_ids:
+                    continue
+                for ws in list(conns):
+                    targets.append((sid, ws, True))
 
         if not targets:
             return 0
 
-        async def _send_one(sid: str, ws: WebSocket):
+        async def _send_one(sid: str, ws: WebSocket, is_prev: bool):
             try:
                 await asyncio.wait_for(ws.send_text(payload), timeout=SEND_TIMEOUT_SEC)
-                return True, (sid, ws)
+                return True, (sid, ws, is_prev)
             except Exception:
-                return False, (sid, ws)
+                return False, (sid, ws, is_prev)
 
-        results = await asyncio.gather(*(_send_one(s, w) for s, w in targets))
+        results = await asyncio.gather(*(_send_one(s, w, p) for s, w, p in targets))
         sent = 0
-        dead: List[tuple[str, WebSocket]] = []
-        for ok, pair in results:
+        dead: List[tuple[str, WebSocket, bool]] = []
+        for ok, item in results:
             if ok:
-                sent += 1
+                if not item[2]:
+                    sent += 1
             else:
-                dead.append(pair)
-        for sid, ws in dead:
-            await self.disconnect(sid, ws)
+                dead.append(item)
+        for sid, ws, is_prev in dead:
+            if is_prev:
+                await self.disconnect_preview(sid, ws)
+            else:
+                await self.disconnect(sid, ws)
         return sent
 
     async def push_refresh(self, reason: str = "manual", target_screen_ids: Optional[Set[str]] = None) -> int:

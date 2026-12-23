@@ -365,11 +365,12 @@ def _file_sig_and_hash(path: Path):
 def _get_player_release_meta() -> Dict[str, Any]:
     agent_path = config.PLAYER_DIR / "agent.py"
     switch_path = config.PLAYER_DIR / "ondeck-switch"
+    sigs_path = config.PLAYER_DIR / "release_sigs.json"
     p_html = config.STATIC_DIR / "player.html"
     p_js = config.STATIC_DIR / "player.js"
     sig = tuple(
         _file_sig_and_hash(p) if p.is_file() else (str(p), 0, 0)
-        for p in (agent_path, switch_path, p_html, p_js)
+        for p in (agent_path, switch_path, sigs_path, p_html, p_js)
     )
     if _release_cache["sig"] == sig and _release_cache["meta"] is not None:
         return _release_cache["meta"]
@@ -381,6 +382,23 @@ def _get_player_release_meta() -> Dict[str, Any]:
 
     switch_bytes = switch_path.read_bytes() if switch_path.is_file() else b""
     switch_sha = hashlib.sha256(switch_bytes).hexdigest() if switch_bytes else ""
+
+    sig_alg = ""
+    agent_sig_b64 = ""
+    switch_sig_b64 = ""
+    if sigs_path.is_file():
+        try:
+            sigs_data = json.loads(sigs_path.read_text(encoding="utf-8"))
+            sig_alg = str(sigs_data.get("algorithm") or "")
+            files_map = sigs_data.get("files") or {}
+            ag_entry = files_map.get("agent.py") or {}
+            if ag_entry.get("sha256") == agent_sha:
+                agent_sig_b64 = str(ag_entry.get("sig_b64") or "")
+            sw_entry = files_map.get("ondeck-switch") or {}
+            if sw_entry.get("sha256") == switch_sha:
+                switch_sig_b64 = str(sw_entry.get("sig_b64") or "")
+        except Exception:
+            pass
 
     ui_h = hashlib.sha256()
     if p_html.is_file():
@@ -395,9 +413,12 @@ def _get_player_release_meta() -> Dict[str, Any]:
         "agent_sha256": agent_sha,
         "agent_bytes": len(agent_bytes),
         "agent_url": "/api/player/agent/file/agent.py",
+        "agent_sig_b64": agent_sig_b64,
         "switch_sha256": switch_sha,
         "switch_bytes": len(switch_bytes),
         "switch_url": "/api/player/agent/file/ondeck-switch",
+        "switch_sig_b64": switch_sig_b64,
+        "sig_alg": sig_alg,
         "player_ui_version": ui_version,
     }
     _release_cache["sig"] = sig
@@ -461,7 +482,8 @@ async def api_player_manifest(screen_id: str, request: Request, at: Optional[str
         if not sc:
             raise HTTPException(status_code=404, detail=f"Screen {screen_id} not found")
         if not at and not _verify_player_token_raw(conn, sc["id"], request.headers.get("x-ondeck-device-token")):
-            raise HTTPException(status_code=401, detail="Invalid or missing player device token")
+            if not auth.get_optional_user(request):
+                raise HTTPException(status_code=401, detail="Invalid or missing player device token")
         manifest = scheduler.resolve_screen_state(conn, sc["id"], now=now_dt)
     finally:
         conn.close()
@@ -522,7 +544,10 @@ async def api_player_heartbeat(screen_id: str, body: HeartbeatBody, request: Req
         "ts": now_iso,
         "agent_version": meta["version"],
         "agent_sha256": meta["agent_sha256"],
+        "agent_sig_b64": meta["agent_sig_b64"],
         "switch_sha256": meta["switch_sha256"],
+        "switch_sig_b64": meta["switch_sig_b64"],
+        "sig_alg": meta["sig_alg"],
         "player_ui_version": meta["player_ui_version"],
     }
 
@@ -545,6 +570,7 @@ def _update_ws_heartbeat(canonical_id: str, current_playing: Optional[str], play
 
 @app.websocket("/ws/player/{screen_id}")
 async def ws_player(websocket: WebSocket, screen_id: str):
+    is_preview_ws = websocket.query_params.get("preview") == "1"
     conn = db.get_conn()
     try:
         sc = db.find_screen(conn, screen_id)
@@ -552,25 +578,33 @@ async def ws_player(websocket: WebSocket, screen_id: str):
             await websocket.close(code=1008, reason="Unknown screen")
             return
         canonical_id = sc["id"]
-        tok = websocket.headers.get("x-ondeck-device-token") or websocket.query_params.get("token")
-        if not _verify_player_token_raw(conn, canonical_id, tok):
-            await websocket.close(code=1008, reason="Unauthorized player")
-            return
+        if is_preview_ws:
+            if config.AUTH_ENABLED and not auth.get_optional_user(websocket):
+                await websocket.close(code=1008, reason="Unauthorized preview")
+                return
+        else:
+            tok = websocket.headers.get("x-ondeck-device-token") or websocket.query_params.get("token")
+            if not _verify_player_token_raw(conn, canonical_id, tok):
+                await websocket.close(code=1008, reason="Unauthorized player")
+                return
     finally:
         conn.close()
 
-    accepted = await hub.connect(canonical_id, websocket)
+    if is_preview_ws:
+        accepted = await hub.connect_preview(canonical_id, websocket)
+    else:
+        accepted = await hub.connect(canonical_id, websocket)
     if not accepted:
         return
     try:
-        await websocket.send_text(json.dumps({"type": "connected", "screen_id": canonical_id}))
+        await websocket.send_text(json.dumps({"type": "connected", "screen_id": canonical_id, "preview": is_preview_ws}))
         while True:
             msg = await websocket.receive_text()
             try:
                 data = json.loads(msg)
                 if data.get("type") == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
-                elif data.get("type") == "heartbeat":
+                elif not is_preview_ws and data.get("type") == "heartbeat":
                     await asyncio.to_thread(
                         _update_ws_heartbeat,
                         canonical_id,
@@ -582,7 +616,10 @@ async def ws_player(websocket: WebSocket, screen_id: str):
     except WebSocketDisconnect:
         pass
     finally:
-        await hub.disconnect(canonical_id, websocket)
+        if is_preview_ws:
+            await hub.disconnect_preview(canonical_id, websocket)
+        else:
+            await hub.disconnect(canonical_id, websocket)
 
 
 # ---------------------------------------------------------------------------
@@ -884,6 +921,8 @@ async def api_screen_install_agent(
     if not sc.get("ip"):
         raise HTTPException(status_code=400, detail="Screen does not have an IP address configured")
 
+    device_token = secrets.token_hex(32)
+    device_token_hash = hashlib.sha256(device_token.encode("utf-8")).hexdigest()
     try:
         res = await asyncio.to_thread(
             fleet.install_player_agent,
@@ -891,6 +930,8 @@ async def api_screen_install_agent(
             sc["id"],
             activate=body.activate,
             server_url=config.PUBLIC_URL,
+            device_token=device_token,
+            trust_if_missing=True,
         )
     except fleet.FleetBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
@@ -901,13 +942,48 @@ async def api_screen_install_agent(
     conn = db.get_conn()
     try:
         if res.get("mode") in ("ondeck", "yodeck"):
-            conn.execute("UPDATE screens SET player_mode = ? WHERE id = ?", (res["mode"], sc["id"]))
+            conn.execute(
+                "UPDATE screens SET player_mode = ?, device_token_hash = ? WHERE id = ?",
+                (res["mode"], device_token_hash, sc["id"]),
+            )
+        else:
+            conn.execute("UPDATE screens SET device_token_hash = ? WHERE id = ?", (device_token_hash, sc["id"]))
         db.log_activity(
             conn,
             "installed OnDeck agent",
             "Screen",
             sc["name"],
             f"{sc['ip']} (auth={res['auth']}, mode={res.get('mode')})",
+            actor=auth.format_actor(user),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"screen_id": sc["id"], "name": sc["name"], **res}
+
+
+@app.post("/api/screens/{screen_id}/trust-host-key")
+async def api_screen_trust_host_key(screen_id: str, user: dict = Depends(auth.require_mis)):
+    conn = db.get_conn()
+    try:
+        sc = db.find_screen(conn, screen_id)
+    finally:
+        conn.close()
+    if not sc:
+        raise HTTPException(status_code=404, detail="Screen not found")
+    if not sc.get("ip"):
+        raise HTTPException(status_code=400, detail="Screen does not have an IP address configured")
+    res = await asyncio.to_thread(fleet.record_pi_host_key, sc["ip"])
+    if not res.get("ok"):
+        raise HTTPException(status_code=502, detail=res.get("error") or f"Failed to record host key for {sc['ip']}")
+    conn = db.get_conn()
+    try:
+        db.log_activity(
+            conn,
+            "pinned SSH host key",
+            "Screen",
+            sc["name"],
+            f"{sc['ip']} ({res.get('keys_recorded', 0)} keys)",
             actor=auth.format_actor(user),
         )
         conn.commit()

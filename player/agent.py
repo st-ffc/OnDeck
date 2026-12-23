@@ -27,14 +27,21 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.3.2"
+AGENT_VERSION = "1.3.3"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
+
+UPDATE_SIGNING_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFyCfF8vJVF1EU1Y8gARU1aYsAfTL
+tEjkmeetdN5NoToRpnQbYiCxGpZWOGaTqbJId6YlnycbEL5JuSC9LlIsHQ==
+-----END PUBLIC KEY-----
+"""
 
 logging.basicConfig(
     level=logging.INFO,
@@ -193,21 +200,63 @@ class SelfUpdater(object):
             return True
         return False
 
-    def record_boot_and_check_rollback(self):
-        """Track consecutive fast restarts after auto-update and roll back to .bak if needed."""
-        bak = self.agent_path + ".bak"
-        count = 0
+    def _verify_signature(self, file_path, sig_b64, label):
+        if not sig_b64:
+            if bool(self.cfg.get("allow_unsigned_updates", False)):
+                return True
+            raise ValueError("%s missing ECDSA signature" % label)
+        pub_pem = (self.cfg.get("update_signing_pubkey_pem") or UPDATE_SIGNING_PUBKEY_PEM or "").strip()
+        if not pub_pem:
+            raise ValueError("No update signing public key configured")
         try:
-            if os.path.isfile(self.boot_file):
-                with open(self.boot_file, "r") as f:
-                    data = json.load(f)
-                count = int(data.get("crash_count", 0))
+            sig_bytes = base64.b64decode(str(sig_b64).strip())
+        except Exception as exc:
+            raise ValueError("%s invalid base64 signature: %s" % (label, exc))
+        if not sig_bytes:
+            raise ValueError("%s empty signature" % label)
+        pub_path = None
+        sig_path = None
+        try:
+            fd_p, pub_path = tempfile.mkstemp(prefix="ondeck-pub-")
+            with os.fdopen(fd_p, "w") as fp:
+                fp.write(pub_pem + "\n")
+            fd_s, sig_path = tempfile.mkstemp(prefix="ondeck-sig-")
+            with os.fdopen(fd_s, "wb") as fs:
+                fs.write(sig_bytes)
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-verify", pub_path, "-signature", sig_path, file_path],
+                capture_output=True,
+                timeout=10,
+            )
+            out = (proc.stdout or b"").decode("utf-8", errors="ignore")
+            if proc.returncode != 0 or "Verified OK" not in out:
+                raise ValueError("%s ECDSA signature verification failed" % label)
+            return True
+        finally:
+            for tp in (pub_path, sig_path):
+                if tp:
+                    try:
+                        os.unlink(tp)
+                    except Exception:
+                        pass
+
+    def record_boot_and_check_rollback(self):
+        """Track consecutive fast restarts ONLY immediately after an update and roll back to .bak if needed."""
+        bak = self.agent_path + ".bak"
+        try:
+            if not os.path.isfile(self.boot_file):
+                return False
+            with open(self.boot_file, "r") as f:
+                data = json.load(f)
         except Exception:
-            count = 0
-        count += 1
+            return False
+        pending_sha = str(data.get("pending_sha") or "").strip()
+        if not pending_sha or not self.local_agent_sha or pending_sha != self.local_agent_sha:
+            return False
+        count = int(data.get("crash_count", 0)) + 1
         if count >= self.MAX_BOOT_CRASHES and os.path.isfile(bak):
             try:
-                log.error("[AUTO-UPDATE] %d consecutive fast crashes detected; rolling back to %s", count, bak)
+                log.error("[AUTO-UPDATE] %d consecutive fast crashes after update %s; rolling back to %s", count, pending_sha[:8], bak)
                 if self.local_agent_sha:
                     self._mark_failed("ag:" + self.local_agent_sha)
                 with open(bak, "rb") as f:
@@ -218,7 +267,10 @@ class SelfUpdater(object):
             except Exception as exc:
                 log.error("[AUTO-UPDATE] Rollback failed: %s", exc)
         try:
-            _atomic_write_bytes(self.boot_file, json.dumps({"crash_count": count, "ts": time.time()}).encode("utf-8"))
+            _atomic_write_bytes(
+                self.boot_file,
+                json.dumps({"pending_sha": pending_sha, "crash_count": count, "ts": time.time()}).encode("utf-8"),
+            )
         except Exception:
             pass
         return False
@@ -226,7 +278,10 @@ class SelfUpdater(object):
     def reset_boot_counter(self):
         try:
             if os.path.isfile(self.boot_file):
-                _atomic_write_bytes(self.boot_file, json.dumps({"crash_count": 0, "ts": time.time()}).encode("utf-8"))
+                _atomic_write_bytes(
+                    self.boot_file,
+                    json.dumps({"pending_sha": "", "crash_count": 0, "ts": time.time()}).encode("utf-8"),
+                )
         except Exception:
             pass
 
@@ -278,7 +333,7 @@ class SelfUpdater(object):
             out.flush()
             os.fsync(out.fileno())
 
-    def _update_switch(self, target_sha):
+    def _update_switch(self, target_sha, target_sig=""):
         if not target_sha or not os.path.isfile(self.switch_path):
             return False
         if not os.access(os.path.dirname(self.switch_path) or ".", os.W_OK):
@@ -296,6 +351,7 @@ class SelfUpdater(object):
             self._download_file("ondeck-switch", tmp)
             if sha256_file(tmp) != target_sha:
                 raise ValueError("ondeck-switch SHA-256 mismatch")
+            self._verify_signature(tmp, target_sig, "ondeck-switch")
             rc = subprocess.call(["bash", "-n", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             if rc != 0:
                 raise ValueError("ondeck-switch failed bash -n syntax check")
@@ -313,7 +369,7 @@ class SelfUpdater(object):
                 pass
             return False
 
-    def _update_agent(self, target_sha, target_ver=""):
+    def _update_agent(self, target_sha, target_ver="", target_sig=""):
         if not target_sha or not os.path.isfile(self.agent_path):
             return False
         if not os.access(os.path.dirname(self.agent_path) or ".", os.W_OK):
@@ -335,6 +391,7 @@ class SelfUpdater(object):
             actual_sha = sha256_file(tmp)
             if actual_sha != target_sha:
                 raise ValueError("agent.py SHA-256 mismatch (got %s, expected %s)" % (actual_sha[:8], target_sha[:8]))
+            self._verify_signature(tmp, target_sig, "agent.py")
             # Validate syntax & top-level main() definition via AST without executing untrusted code as root
             with open(tmp, "rb") as f:
                 src = f.read()
@@ -348,6 +405,13 @@ class SelfUpdater(object):
             with open(self.agent_path, "rb") as f:
                 _atomic_write_bytes(self.agent_path + ".bak", f.read(), mode=0o755)
             _atomic_write_bytes(self.agent_path, src, mode=0o755)
+            try:
+                _atomic_write_bytes(
+                    self.boot_file,
+                    json.dumps({"pending_sha": actual_sha, "crash_count": 0, "ts": time.time()}).encode("utf-8"),
+                )
+            except Exception:
+                pass
             try:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
@@ -395,17 +459,21 @@ class SelfUpdater(object):
         if not self._updates_transport_allowed():
             log.warning("[AUTO-UPDATE] Skipping update over non-HTTPS server_url (%s); set allow_insecure_updates=true to override.", self.server_url)
             return False
-        meta = hint_meta if (isinstance(hint_meta, dict) and hint_meta.get("agent_sha256")) else None
+        meta = hint_meta if (isinstance(hint_meta, dict) and hint_meta.get("agent_sha256") and "agent_sig_b64" in hint_meta) else None
         if meta is None:
             try:
                 meta = self._fetch_meta()
             except Exception as exc:
                 log.warning("[AUTO-UPDATE] Could not fetch agent meta: %s", exc)
                 return False
-        self._update_switch((meta.get("switch_sha256") or "").strip())
+        self._update_switch(
+            (meta.get("switch_sha256") or "").strip(),
+            (meta.get("switch_sig_b64") or "").strip(),
+        )
         return self._update_agent(
             (meta.get("agent_sha256") or "").strip(),
             (meta.get("agent_version") or meta.get("version") or "").strip(),
+            (meta.get("agent_sig_b64") or "").strip(),
         )
 
 
@@ -2072,6 +2140,9 @@ class KioskController(object):
         port = int(cfg.get("local_port", 8787))
         ws_base = cfg["server_url"].replace("https://", "wss://").replace("http://", "ws://")
         ws_url = "%s/ws/player/%s" % (ws_base, urllib.parse.quote(str(cfg["screen_id"])))
+        dev_tok = str(cfg.get("device_token") or "").strip()
+        if dev_tok:
+            ws_url = ws_url + "?token=" + urllib.parse.quote(dev_tok, safe="")
         local_tok = getattr(state, "local_token", "") if state is not None else ""
         self.player_url = "http://127.0.0.1:%d/player?screen_id=%s&manifest_url=/local/manifest&ws_url=%s&local_token=%s" % (
             port,

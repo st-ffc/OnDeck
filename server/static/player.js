@@ -901,7 +901,8 @@
 
   function resolveWsUrl() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const fallback = `${proto}//${window.location.host}/ws/player/${encodeURIComponent(screenId)}`;
+    const qs = (isPreview && !isLocalKiosk) ? "?preview=1" : "";
+    const fallback = `${proto}//${window.location.host}/ws/player/${encodeURIComponent(screenId)}${qs}`;
     if (!isLocalKiosk) return fallback;
     const raw = params.get("ws_url");
     if (!raw) return fallback;

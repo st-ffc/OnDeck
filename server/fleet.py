@@ -99,7 +99,7 @@ def parse_status_output(output: str) -> Dict[str, Any]:
 
 
 REMOTE_EXEC = r'''
-import base64, json, os, shlex, subprocess, sys
+import atexit, base64, json, os, shlex, subprocess, sys, tempfile
 
 payload = globals().get("FLEET_PAYLOAD")
 if payload is None:
@@ -108,6 +108,20 @@ action = payload["action"]
 ip = payload["ip"]
 opts = payload.get("opts") or {}
 known_hosts = (payload.get("known_hosts") or "").strip()
+known_hosts_data = payload.get("known_hosts_data") or ""
+strict_host_keys = bool(payload.get("strict_host_keys", False))
+allow_password_fallback = bool(payload.get("allow_password_fallback", False))
+
+_TEMP_KH = None
+if known_hosts_data:
+    _kh_fd, _TEMP_KH = tempfile.mkstemp(prefix="ondeck-kh-")
+    try:
+        os.write(_kh_fd, known_hosts_data.encode("utf-8"))
+    finally:
+        os.close(_kh_fd)
+    os.chmod(_TEMP_KH, 0o600)
+    known_hosts = _TEMP_KH
+    atexit.register(lambda p=_TEMP_KH: os.path.exists(p) and os.unlink(p))
 
 _NOTES_CACHE = None
 
@@ -146,7 +160,9 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
         "-o", "LogLevel=ERROR",
         "-o", "ConnectTimeout=5",
     ]
-    if known_hosts:
+    if strict_host_keys or known_hosts:
+        if not known_hosts or not os.path.isfile(known_hosts) or os.path.getsize(known_hosts) == 0:
+            return False, "host_key_missing", "Strict SSH host key verification is enabled, but known_hosts is missing or empty."
         ssh_opts.extend(["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"])
     else:
         ssh_opts.extend(["-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null"])
@@ -170,6 +186,9 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
     except Exception as e:
         return False, "root_key", str(e)
 
+    if not allow_password_fallback:
+        return False, "root_key", (err or "SSH key authentication failed (password fallback disabled).").strip()[-800:]
+
     pw = load_notes_password(target_ip)
     if not pw:
         return False, "no_pw", "Permission denied and no password found in inventory device notes."
@@ -180,7 +199,9 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
         return False, "no_paramiko", "Permission denied on SSH key and paramiko is not installed on jump host."
 
     c = paramiko.SSHClient()
-    if known_hosts and os.path.isfile(known_hosts):
+    if strict_host_keys or known_hosts:
+        if not known_hosts or not os.path.isfile(known_hosts) or os.path.getsize(known_hosts) == 0:
+            return False, "host_key_missing", "Strict SSH host key verification is enabled, but known_hosts is missing or empty."
         c.load_host_keys(known_hosts)
         c.set_missing_host_key_policy(paramiko.RejectPolicy())
     else:
@@ -203,7 +224,8 @@ def run_on_pi(target_ip, cmd, timeout=60, stdin_data=None):
                     w_err = se_w.read().decode("utf-8", errors="replace").strip()
                     return False, "user_sudo", f"Failed to stage remote input: {w_err or tmp_out}"
                 tmp_in = tmp_out
-                remote_exec_cmd = f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)} < {shlex.quote(tmp_in)}"
+                inner_cmd = f"({cmd}) < {shlex.quote(tmp_in)}"
+                remote_exec_cmd = f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(inner_cmd)}"
             else:
                 remote_exec_cmd = f"sudo -S -p '' env LC_ALL=C bash -c {shlex.quote(cmd)}"
             si, so, se = c.exec_command(remote_exec_cmd, timeout=timeout)
@@ -957,6 +979,7 @@ elif action == "install":
         "server_url": opts["server_url"],
         "screen_id": opts.get("screen_id") or "",
         "activate": bool(opts.get("activate")),
+        "device_token": opts.get("device_token") or "",
     }
     installer_py = (
         "import base64, json, os, shutil, subprocess, sys, tempfile\n"
@@ -975,7 +998,10 @@ elif action == "install":
         "        cmd.extend(['--screen-id', p['screen_id']])\n"
         "    if p.get('activate'):\n"
         "        cmd.append('--activate')\n"
-        "    r = subprocess.run(cmd)\n"
+        "    env = dict(os.environ)\n"
+        "    if p.get('device_token'):\n"
+        "        env['ONDECK_DEVICE_TOKEN'] = str(p['device_token']).strip()\n"
+        "    r = subprocess.run(cmd, env=env)\n"
         "    raise SystemExit(r.returncode)\n"
         "finally:\n"
         "    shutil.rmtree(tmp, ignore_errors=True)\n"
@@ -1286,6 +1312,7 @@ def run_remote_action(
     mode: str = "",
     activate: bool = False,
     server_url: str = "",
+    device_token: str = "",
     command: str = "",
     volume: Optional[int] = None,
     muted: Optional[bool] = None,
@@ -1318,6 +1345,7 @@ def run_remote_action(
             "server_url": (server_url or config.PUBLIC_URL).rstrip("/"),
             "screen_id": screen_id or "",
             "activate": bool(activate),
+            "device_token": (device_token or "").strip(),
         }
     elif action == "switch":
         if mode not in _VALID_MODES:
@@ -1381,12 +1409,31 @@ def run_remote_action(
         }
 
     try:
+        known_hosts_data = ""
+        strict_hk = bool(config.SSH_KNOWN_HOSTS)
+        if strict_hk:
+            if not os.path.isfile(config.SSH_KNOWN_HOSTS):
+                return {
+                    "ip": clean_ip,
+                    "ok": False,
+                    "auth": "host_key_missing",
+                    "output": f"ONDECK_SSH_KNOWN_HOSTS file not found: {config.SSH_KNOWN_HOSTS}",
+                    "mode": "unknown",
+                    "installed": None,
+                    "services": {},
+                    "mgmt": {},
+                }
+            known_hosts_data = open(config.SSH_KNOWN_HOSTS, "r", encoding="utf-8", errors="replace").read()
+
         envelope = {
             "driver": REMOTE_EXEC,
             "action": action,
             "ip": clean_ip,
             "opts": opts,
             "known_hosts": config.SSH_KNOWN_HOSTS,
+            "known_hosts_data": known_hosts_data,
+            "strict_host_keys": strict_hk,
+            "allow_password_fallback": bool(config.ALLOW_PASSWORD_FALLBACK),
         }
         remote_cmd = (
             "python3 -c 'import json,sys; p=json.load(sys.stdin); "
@@ -1399,7 +1446,7 @@ def run_remote_action(
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=8",
         ]
-        if config.SSH_KNOWN_HOSTS:
+        if strict_hk:
             ssh_cmd.extend(["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={config.SSH_KNOWN_HOSTS}"])
         else:
             ssh_cmd.extend(["-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null"])
@@ -1552,6 +1599,88 @@ def run_remote_action(
             lock.release()
 
 
+def _known_hosts_has_host(kh_path: str, host: str) -> bool:
+    if not kh_path or not os.path.isfile(kh_path):
+        return False
+    try:
+        for ln in open(kh_path, "r", encoding="utf-8", errors="replace"):
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            hosts_field = s.split(" ", 1)[0]
+            if host in hosts_field.split(","):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _stage_ssh_key() -> Optional[str]:
+    if not (config.SSH_KEY_PATH and os.path.isfile(config.SSH_KEY_PATH)):
+        return None
+    key_path = config.SSH_KEY_PATH
+    try:
+        st = os.stat(key_path)
+        if (st.st_mode & 0o077) != 0:
+            staged = "/tmp/ondeck-ssh-key"
+            if not os.path.exists(staged) or os.path.getmtime(key_path) > os.path.getmtime(staged):
+                data = open(key_path, "rb").read()
+                fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
+            key_path = staged
+    except Exception:
+        pass
+    return key_path
+
+
+def record_pi_host_key(ip: str) -> Dict[str, Any]:
+    """Scan a Pi's SSH host keys via the jump box and upsert them into ONDECK_SSH_KNOWN_HOSTS."""
+    clean_ip = _validate_ip(ip)
+    kh_path = (config.SSH_KNOWN_HOSTS or "").strip()
+    if not kh_path:
+        return {"ok": False, "ip": clean_ip, "error": "ONDECK_SSH_KNOWN_HOSTS is not configured."}
+    if not config.JUMP_HOST:
+        return {"ok": False, "ip": clean_ip, "error": "ONDECK_JUMP_HOST is not configured."}
+    if not os.path.isfile(kh_path):
+        return {"ok": False, "ip": clean_ip, "error": f"known_hosts file not found: {kh_path}"}
+
+    ssh_cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={kh_path}",
+    ]
+    key_path = _stage_ssh_key()
+    if key_path:
+        ssh_cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend(["--", config.JUMP_HOST, f"ssh-keyscan -T 5 -t ed25519,rsa {clean_ip} 2>/dev/null"])
+    proc = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=20)
+    new_lines = [
+        ln.strip() for ln in (proc.stdout or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#") and ln.strip().split(" ", 1)[0].split(",")[0] == clean_ip
+    ]
+    if not new_lines:
+        return {"ok": False, "ip": clean_ip, "error": (proc.stderr or "No SSH host keys returned").strip()[:300]}
+
+    with _locks_guard:
+        existing = open(kh_path, "r", encoding="utf-8", errors="replace").read().splitlines()
+        kept = []
+        for ln in existing:
+            s = ln.strip()
+            if s and not s.startswith("#") and clean_ip in s.split(" ", 1)[0].split(","):
+                continue
+            kept.append(ln)
+        merged = "\n".join(kept + new_lines).rstrip("\n") + "\n"
+        tmp = kh_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(merged)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, kh_path)
+
+    return {"ok": True, "ip": clean_ip, "keys_recorded": len(new_lines)}
+
+
 def get_player_status(ip: str) -> Dict[str, Any]:
     return run_remote_action(ip, "status")
 
@@ -1561,13 +1690,21 @@ def install_player_agent(
     screen_id: str,
     activate: bool = False,
     server_url: Optional[str] = None,
+    device_token: str = "",
+    trust_if_missing: bool = False,
 ) -> Dict[str, Any]:
+    clean_ip = _validate_ip(ip)
+    if trust_if_missing and config.SSH_KNOWN_HOSTS and not _known_hosts_has_host(config.SSH_KNOWN_HOSTS, clean_ip):
+        hk_res = record_pi_host_key(clean_ip)
+        if not hk_res.get("ok"):
+            logger.warning("Could not pre-record host key for %s: %s", clean_ip, hk_res.get("error"))
     return run_remote_action(
-        ip,
+        clean_ip,
         "install",
         screen_id=screen_id,
         activate=activate,
         server_url=server_url or config.PUBLIC_URL,
+        device_token=device_token,
     )
 
 

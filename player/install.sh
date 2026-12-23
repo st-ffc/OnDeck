@@ -112,6 +112,9 @@ if existing:
         if k in ("cache_dir", "chromium_profile_dir") and cache_dir.startswith("/ds_storage/"):
             continue
         cfg[k] = v
+env_tok = (os.environ.get("ONDECK_DEVICE_TOKEN") or "").strip()
+if env_tok:
+    cfg["device_token"] = env_tok
 tmp_path = cfg_path + ".tmp"
 with open(tmp_path, "w") as f:
     json.dump(cfg, f, indent=2)
