@@ -1918,7 +1918,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.4.1"
+    assert mod.AGENT_VERSION == "1.4.2"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1951,7 +1951,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.4.1"
+    assert mod.AGENT_VERSION == "1.4.2"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -3077,7 +3077,7 @@ def test_security_hardening_five_fixes(seeded_env, monkeypatch, tmp_path):
 
     # Release meta exposes signature fields once signed
     meta = client.get("/api/player/agent/meta").json()
-    assert meta["version"] == "1.4.1"
+    assert meta["version"] == "1.4.2"
     assert meta["sig_alg"] == "ecdsa-sha256"
     assert meta["agent_sig_b64"]
     assert meta["switch_sig_b64"]
@@ -3768,7 +3768,7 @@ def test_widgets_weather_monitor_and_agent_helpers(seeded_env, monkeypatch):
     spec = importlib.util.spec_from_file_location("ondeck_agent_v140", agent_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.AGENT_VERSION == "1.4.1"
+    assert mod.AGENT_VERSION == "1.4.2"
     telem = mod.collect_telemetry()
     assert isinstance(telem, dict)
     assert "watchdog_allow_reboot" in telem
@@ -3784,7 +3784,7 @@ def test_kiosk_resolution_selection_and_fleet_persistence(tmp_path):
     spec = importlib.util.spec_from_file_location("ondeck_agent_v141", agent_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.AGENT_VERSION == "1.4.1"
+    assert mod.AGENT_VERSION == "1.4.2"
 
     # Explicit 1920x1080
     s1 = mod._write_kiosk_xinit_script(
@@ -3814,6 +3814,57 @@ def test_kiosk_resolution_selection_and_fleet_persistence(tmp_path):
     # Fleet set_display persists resolution & dispatches set_watchdog
     assert "d['resolution'] =" in fleet.REMOTE_EXEC
     assert '"set_display", "set_watchdog"' in fleet.REMOTE_EXEC
+
+
+def test_omxplayer_uses_physical_unrotated_dimensions_on_portrait(monkeypatch, tmp_path):
+    import importlib.util
+    import subprocess
+
+    agent_path = Path(__file__).resolve().parent.parent / "player" / "agent.py"
+    spec = importlib.util.spec_from_file_location("ondeck_agent_v142", agent_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.AGENT_VERSION == "1.4.2"
+
+    class _FakeState:
+        cfg = {"rotation": "left", "resolution": "1080x1920", "display": ":0"}
+
+    # Case 1: tvservice returns physical 1920x1080 even when rotated left
+    def _fake_tv(cmd, **kw):
+        if cmd[0] == "tvservice":
+            return b"state 0xa [HDMI CUSTOM RGB lim 16:9], 1920x1080 @ 60.00Hz, progressive\n"
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "check_output", _fake_tv)
+    hw = mod.HardwareVideoPlayer(_FakeState())
+    assert (hw.width, hw.height) == (1920, 1080)
+    assert hw.orientation == 270
+    cmd = hw.build_command("/ds_storage/ondeck/cache/videos/v.mp4", fit="fit", mute=True)
+    assert cmd[cmd.index("--win") + 1] == "0 0 1920 1080"
+    assert cmd[cmd.index("--orientation") + 1] == "270"
+
+    # Case 2: tvservice unavailable -> xrandr active mode line (NOT rotated 'current 1080 x 1920')
+    def _fake_xr(cmd, **kw):
+        if cmd[0] == "tvservice":
+            raise FileNotFoundError("tvservice")
+        if cmd[0] == "xrandr":
+            return (
+                b"Screen 0: minimum 320 x 200, current 1080 x 1920, maximum 7680 x 7680\n"
+                b"HDMI-1 connected primary 1080x1920+0+0 left (normal left inverted right)\n"
+                b"   3840x2160     30.00 +\n"
+                b"   1920x1080     60.00*   50.00\n"
+            )
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "check_output", _fake_xr)
+    assert hw._detect_dimensions() == (1920, 1080)
+
+    # Case 3: both unavailable -> cfg resolution swapped to landscape physical
+    def _fake_none(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "check_output", _fake_none)
+    assert hw._detect_dimensions() == (1920, 1080)
 
 
 

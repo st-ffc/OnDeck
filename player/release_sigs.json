@@ -2,8 +2,8 @@
   "algorithm": "ecdsa-sha256",
   "files": {
     "agent.py": {
-      "sha256": "0c77ea43198b842cc4e6aa38e1d11c65a371ca81c9e5d0862c087f0035e81a62",
-      "sig_b64": "MEYCIQDLu5Vk8IMEMl2lmQnZgv75oxluIkRY0IhfJErVT5KGcAIhAIBBXl58kfdZnN3PO9X8rOH1Fha9hCobXXP0GskN2pF/"
+      "sha256": "856e75093cf86df645dc4fca3a7cccab1fba39960adb9df1094d79d480d780e2",
+      "sig_b64": "MEYCIQCCEZKwm0BOokzSca+YF3T/sx8rMXvSC4CwmjVTsuXWxQIhAMjFDvDCBnPEPOIKjKbogd1eIK7TIzodvWIGHJiXcRG9"
     },
     "ondeck-switch": {
       "sha256": "a36d02e1e82badf0934600b7ff97bf188c2ea4348e5dbcc754e569f0d9ac84b8",

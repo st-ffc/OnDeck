@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.4.1"
+AGENT_VERSION = "1.4.2"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 UPDATE_SIGNING_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
@@ -769,19 +769,8 @@ class HardwareVideoPlayer(object):
         self._play_gen = 0
 
     def _detect_dimensions(self):
-        try:
-            env = dict(os.environ)
-            env.setdefault("DISPLAY", str(self.cfg.get("display") or ":0"))
-            out = subprocess.check_output(["xrandr", "--current"], env=env, stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
-            m = re.search(r"current\s+(\d{3,4})\s*x\s*(\d{3,4})", out)
-            if m:
-                return int(m.group(1)), int(m.group(2))
-        except Exception:
-            pass
-        cfg_res = str(self.cfg.get("resolution") or "").strip().lower()
-        m_cfg = re.match(r"^(\d{3,4})x(\d{3,4})$", cfg_res)
-        if m_cfg:
-            return int(m_cfg.group(1)), int(m_cfg.group(2))
+        # omxplayer --win uses the physical unrotated DispmanX framebuffer dimensions
+        # (e.g. 1920x1080 even when X11 is rotated left/right to 1080x1920).
         try:
             out = subprocess.check_output(["tvservice", "-s"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
             m = re.search(r"(\d{3,4})x(\d{3,4})", out)
@@ -789,6 +778,22 @@ class HardwareVideoPlayer(object):
                 return int(m.group(1)), int(m.group(2))
         except Exception:
             pass
+        try:
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", str(self.cfg.get("display") or ":0"))
+            out = subprocess.check_output(["xrandr", "--current"], env=env, stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
+            m_mode = re.search(r"^\s+(\d{3,4})x(\d{3,4})\s+.*\*", out, re.MULTILINE)
+            if m_mode:
+                return int(m_mode.group(1)), int(m_mode.group(2))
+        except Exception:
+            pass
+        cfg_res = str(self.cfg.get("resolution") or "").strip().lower()
+        m_cfg = re.match(r"^(\d{3,4})x(\d{3,4})$", cfg_res)
+        if m_cfg:
+            w, h = int(m_cfg.group(1)), int(m_cfg.group(2))
+            if w < h:
+                w, h = h, w
+            return w, h
         return 1920, 1080
 
     def _detect_orientation(self):
