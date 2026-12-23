@@ -647,13 +647,18 @@ def import_schedules(export_dir: Path, db_path: Path | None = None) -> dict:
                     days = [i for i, ch in enumerate(bits) if ch == "1"]
                     if not days:
                         continue
+                    skip_dates = sorted({
+                        ex["skip_on"] for ex in (ev.get("exceptions") or [])
+                        if isinstance(ex, dict) and ex.get("skip_on")
+                    })
                     conn.execute(
                         """INSERT INTO schedule_rules
-                           (screen_id, schedule_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
-                           VALUES (?, ?, ?, 'weekly', ?, ?, ?, NULL, NULL, ?, ?, 1)""",
+                           (screen_id, schedule_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, skip_dates_json, show_id, priority, enabled)
+                           VALUES (?, ?, ?, 'weekly', ?, ?, ?, NULL, NULL, ?, ?, ?, 1)""",
                         (
                             "", sched_id, rule_name, json.dumps(days),
                             start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M"),
+                            json.dumps(skip_dates),
                             show_id, priority,
                         ),
                     )

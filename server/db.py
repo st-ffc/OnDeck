@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS schedule_rules (
     end_time TEXT,                   -- HH:MM (for weekly)
     start_at TEXT,                   -- ISO-8601 (for once)
     end_at TEXT,                     -- ISO-8601 (for once)
+    skip_dates_json TEXT,            -- JSON list of YYYY-MM-DD exception dates (for weekly)
     show_id TEXT NOT NULL,
     priority INTEGER NOT NULL DEFAULT 10,
     enabled INTEGER NOT NULL DEFAULT 1
@@ -228,6 +229,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
         sr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedule_rules)").fetchall()}
         if "schedule_id" not in sr_cols:
             conn.execute("ALTER TABLE schedule_rules ADD COLUMN schedule_id TEXT")
+        if "skip_dates_json" not in sr_cols:
+            conn.execute("ALTER TABLE schedule_rules ADD COLUMN skip_dates_json TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_schedule_rules_sched ON schedule_rules(schedule_id)")
         conn.commit()
     finally:
@@ -351,6 +354,7 @@ def row_to_schedule(row: sqlite3.Row) -> Dict[str, Any]:
         "end_time": row["end_time"],
         "start_at": row["start_at"],
         "end_at": row["end_at"],
+        "skip_dates": _loads(row["skip_dates_json"], []) if "skip_dates_json" in keys else [],
         "show_id": row["show_id"],
         "priority": row["priority"],
         "enabled": bool(row["enabled"]),

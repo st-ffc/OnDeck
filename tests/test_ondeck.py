@@ -3222,6 +3222,118 @@ const O = ctx.window.OnDeck;
     assert proc.returncode == 0, f"Frontend teardown/hash test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+def test_schedule_skip_dates_single_occurrence(seeded_env):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    tz = ZoneInfo("America/Los_Angeles")
+
+    shows = client.get("/api/shows", cookies=mis).json()
+    filler_id = shows[0]["id"]
+    friday_id = shows[1]["id"]
+    sc = client.get("/api/screens", cookies=mis).json()[0]
+    sc_id = sc["id"]
+    orig_default = sc.get("default_show_id")
+
+    ns = client.post("/api/named-schedules", json={"name": "Skip Date Test", "filler_show_id": filler_id}, cookies=mis).json()
+    ns_id = ns["id"]
+    try:
+        client.patch(f"/api/screens/{sc_id}", json={"default_show_id": ns_id}, cookies=mis)
+        rule = client.post(
+            "/api/schedules",
+            json={
+                "schedule_id": ns_id,
+                "name": "Friday Lunch",
+                "rule_type": "weekly",
+                "days_of_week": [4],
+                "start_time": "11:00",
+                "end_time": "15:00",
+                "show_id": friday_id,
+                "priority": 20,
+                "enabled": True,
+            },
+            cookies=mis,
+        ).json()
+        rid = rule["id"]
+
+        # Invalid date -> 422
+        assert client.post(f"/api/schedules/{rid}/skip-date", json={"date": "2026-13-45"}, cookies=mis).status_code == 422
+        # Skip Christmas Day 2026 (Friday)
+        sk = client.post(f"/api/schedules/{rid}/skip-date", json={"date": "2026-12-25"}, cookies=mis)
+        assert sk.status_code == 200, sk.text
+        assert sk.json()["skip_dates"] == ["2026-12-25"]
+
+        conn = db.get_conn()
+        try:
+            # Christmas Friday 12:30 -> filler (skipped!)
+            m_xmas = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2026, 12, 25, 12, 30, tzinfo=tz))
+            assert m_xmas["show"]["id"] == filler_id
+            # Next Friday 2027-01-01 12:30 -> Friday Lunch (still active!)
+            m_jan1 = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2027, 1, 1, 12, 30, tzinfo=tz))
+            assert m_jan1["show"]["id"] == friday_id
+        finally:
+            conn.close()
+
+        # PUT omitting skip_dates preserves existing skip_dates
+        upd_keep = client.put(
+            f"/api/schedules/{rid}",
+            json={
+                "schedule_id": ns_id,
+                "name": "Friday Lunch",
+                "rule_type": "weekly",
+                "days_of_week": [4],
+                "start_time": "11:00",
+                "end_time": "15:00",
+                "show_id": friday_id,
+                "priority": 25,
+                "enabled": True,
+            },
+            cookies=mis,
+        )
+        assert upd_keep.status_code == 200
+        assert upd_keep.json()["skip_dates"] == ["2026-12-25"]
+
+        # PUT with skip_dates: [] restores Christmas Friday
+        upd_clr = client.put(
+            f"/api/schedules/{rid}",
+            json={
+                "schedule_id": ns_id,
+                "name": "Friday Lunch",
+                "rule_type": "weekly",
+                "days_of_week": [4],
+                "start_time": "11:00",
+                "end_time": "15:00",
+                "show_id": friday_id,
+                "priority": 25,
+                "enabled": True,
+                "skip_dates": [],
+            },
+            cookies=mis,
+        )
+        assert upd_clr.status_code == 200
+        assert upd_clr.json()["skip_dates"] == []
+
+        # Overnight rule skip_dates skips both pre-midnight and post-midnight segments
+        ov_rule = {
+            "rule_type": "weekly",
+            "enabled": True,
+            "days_of_week": [4],
+            "start_time": "22:00",
+            "end_time": "02:00",
+            "skip_dates": ["2026-12-25"],
+        }
+        assert scheduler._rule_matches_now(ov_rule, scheduler.parse_dt("2026-12-25T23:30:00-08:00")) is False
+        assert scheduler._rule_matches_now(ov_rule, scheduler.parse_dt("2026-12-26T01:30:00-08:00")) is False
+        assert scheduler._rule_matches_now(ov_rule, scheduler.parse_dt("2027-01-01T23:30:00-08:00")) is True
+        assert scheduler._rule_matches_now(ov_rule, scheduler.parse_dt("2027-01-02T01:30:00-08:00")) is True
+    finally:
+        client.delete(f"/api/named-schedules/{ns_id}", cookies=mis)
+        client.patch(f"/api/screens/{sc_id}", json={"default_show_id": orig_default}, cookies=mis)
+
+
+
 
 
 

@@ -2090,8 +2090,29 @@ class ScheduleCreateBody(BaseModel):
     end_time: Optional[str] = None
     start_at: Optional[str] = None
     end_at: Optional[str] = None
+    skip_dates: Optional[List[str]] = None
     priority: int = 20
     enabled: bool = True
+
+
+class SkipDateBody(BaseModel):
+    date: str
+
+
+def _normalize_skip_dates(raw: Optional[List[str]]) -> List[str]:
+    if not raw:
+        return []
+    out = set()
+    for item in raw:
+        d = str(item or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+            raise HTTPException(status_code=422, detail=f"Invalid skip date (expected YYYY-MM-DD): {d!r}")
+        try:
+            datetime.strptime(d, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Invalid calendar date: {d!r}")
+        out.add(d)
+    return sorted(out)
 
 
 def _validate_schedule_body(body: ScheduleCreateBody) -> None:
@@ -2119,6 +2140,7 @@ async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(aut
     eff_screen_id = (body.screen_id or "").strip() or eff_sched_id
     if not eff_screen_id:
         raise HTTPException(status_code=422, detail="screen_id or schedule_id is required")
+    norm_skips = _normalize_skip_dates(body.skip_dates) if body.rule_type == "weekly" else []
     conn = db.get_conn()
     try:
         db.begin_immediate(conn)
@@ -2128,12 +2150,13 @@ async def api_create_schedule(body: ScheduleCreateBody, user: dict = Depends(aut
             raise HTTPException(status_code=404, detail="Scheduled content item not found")
         cur = conn.execute(
             """INSERT INTO schedule_rules
-               (screen_id, schedule_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, show_id, priority, enabled)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (screen_id, schedule_id, name, rule_type, days_of_week_json, start_time, end_time, start_at, end_at, skip_dates_json, show_id, priority, enabled)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 eff_screen_id, eff_sched_id, body.name, body.rule_type,
                 json.dumps(body.days_of_week) if body.days_of_week is not None else None,
                 body.start_time, body.end_time, body.start_at, body.end_at,
+                json.dumps(norm_skips) if body.rule_type == "weekly" else None,
                 body.show_id, body.priority, 1 if body.enabled else 0,
             ),
         )
@@ -2165,16 +2188,24 @@ async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict
         old_sched_id = existing["schedule_id"] if "schedule_id" in existing.keys() else None
         eff_sched_id = (body.schedule_id or "").strip() or old_sched_id
         eff_screen_id = (body.screen_id or "").strip() or eff_sched_id or old_screen_id
+        fields_set = body.model_fields_set if hasattr(body, "model_fields_set") else body.__fields_set__
+        if body.rule_type == "weekly":
+            if "skip_dates" in fields_set:
+                norm_skips_json = json.dumps(_normalize_skip_dates(body.skip_dates))
+            else:
+                norm_skips_json = existing["skip_dates_json"] if "skip_dates_json" in existing.keys() else None
+        else:
+            norm_skips_json = None
         conn.execute(
             """UPDATE schedule_rules
                SET screen_id=?, schedule_id=?, name=?, rule_type=?, days_of_week_json=?,
-                   start_time=?, end_time=?, start_at=?, end_at=?,
+                   start_time=?, end_time=?, start_at=?, end_at=?, skip_dates_json=?,
                    show_id=?, priority=?, enabled=?
                WHERE id=?""",
             (
                 eff_screen_id, eff_sched_id, body.name, body.rule_type,
                 json.dumps(body.days_of_week) if body.days_of_week is not None else None,
-                body.start_time, body.end_time, body.start_at, body.end_at,
+                body.start_time, body.end_time, body.start_at, body.end_at, norm_skips_json,
                 body.show_id, body.priority, 1 if body.enabled else 0,
                 rule_id,
             ),
@@ -2188,6 +2219,34 @@ async def api_update_schedule(rule_id: int, body: ScheduleCreateBody, user: dict
         conn.close()
     if targets:
         await hub.push_refresh(reason="schedule_updated", target_screen_ids=targets)
+    return updated
+
+
+@app.post("/api/schedules/{rule_id}/skip-date")
+async def api_skip_schedule_date(rule_id: int, body: SkipDateBody, user: dict = Depends(auth.require_content_editor)):
+    skip_date = _normalize_skip_dates([body.date])[0]
+    conn = db.get_conn()
+    try:
+        db.begin_immediate(conn)
+        row = conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Schedule rule not found")
+        if row["rule_type"] != "weekly":
+            raise HTTPException(status_code=400, detail="Only recurring weekly rules support skipping a single date.")
+        cur_skips = set(json.loads(row["skip_dates_json"] or "[]")) if ("skip_dates_json" in row.keys() and row["skip_dates_json"]) else set()
+        cur_skips.add(skip_date)
+        conn.execute("UPDATE schedule_rules SET skip_dates_json = ? WHERE id = ?", (json.dumps(sorted(cur_skips)), rule_id))
+        sid = row["screen_id"]
+        sched_id = row["schedule_id"] if "schedule_id" in row.keys() else None
+        targets = _screens_using_schedule(conn, sched_id, sid)
+        db.bump_pending_changes(conn)
+        db.log_activity(conn, "skipped occurrence", "Schedule", row["name"], skip_date, actor=auth.format_actor(user))
+        conn.commit()
+        updated = db.row_to_schedule(conn.execute("SELECT * FROM schedule_rules WHERE id = ?", (rule_id,)).fetchone())
+    finally:
+        conn.close()
+    if targets:
+        await hub.push_refresh(reason="schedule_date_skipped", target_screen_ids=targets)
     return updated
 
 

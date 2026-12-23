@@ -192,25 +192,29 @@
       const dayIdx = (dateObj.getDay() + 6) % 7;
       const prevDayIdx = (dayIdx + 6) % 7;
       const dIso = isoDate(dateObj);
+      const prevDate = new Date(dateObj);
+      prevDate.setDate(dateObj.getDate() - 1);
+      const prevIso = isoDate(prevDate);
       const out = [];
       rules.forEach(r => {
         if (r.rule_type === "weekly") {
           const days = r.days_of_week || [];
+          const skipSet = new Set(r.skip_dates || []);
           const [sh, sm] = (r.start_time || "08:00").split(":").map(Number);
           const [eh, em] = (r.end_time || "12:00").split(":").map(Number);
           const sHr = sh + sm / 60;
           const eHr = eh + em / 60;
           if (sHr <= eHr) {
-            if (days.includes(dayIdx)) {
-              out.push({ r, sHr, eHr, label: `${r.start_time}–${r.end_time}` });
+            if (days.includes(dayIdx) && !skipSet.has(dIso)) {
+              out.push({ r, sHr, eHr, label: `${r.start_time}–${r.end_time}`, occDate: dIso });
             }
           } else {
             // Overnight window: split across midnight
-            if (days.includes(dayIdx)) {
-              out.push({ r, sHr, eHr: 24, label: `${r.start_time}–24:00 (cont.)` });
+            if (days.includes(dayIdx) && !skipSet.has(dIso)) {
+              out.push({ r, sHr, eHr: 24, label: `${r.start_time}–24:00 (cont.)`, occDate: dIso });
             }
-            if (days.includes(prevDayIdx)) {
-              out.push({ r, sHr: 0, eHr, label: `00:00–${r.end_time} (prev.)` });
+            if (days.includes(prevDayIdx) && !skipSet.has(prevIso)) {
+              out.push({ r, sHr: 0, eHr, label: `00:00–${r.end_time} (prev.)`, occDate: prevIso });
             }
           }
         } else if (r.rule_type === "once" && r.start_at && r.end_at) {
@@ -220,7 +224,7 @@
             const en = dIso === eDate ? r.end_at.slice(11, 16) : "23:59";
             const [sh, sm] = st.split(":").map(Number);
             const [eh, em] = en.split(":").map(Number);
-            out.push({ r, sHr: sh + sm / 60, eHr: eh + em / 60, label: `ONCE ${st}–${en}` });
+            out.push({ r, sHr: sh + sm / 60, eHr: eh + em / 60, label: `ONCE ${st}–${en}`, occDate: dIso });
           }
         }
       });
@@ -240,7 +244,7 @@
         cells.push(`
           <div class="month-cell ${d.getMonth() !== anchor.getMonth() ? "other-month" : ""} ${isSameDay(d, today) ? "is-today" : ""}" data-slot-date="${isoDate(d)}" data-slot-day="${(d.getDay() + 6) % 7}">
             <div style="font-size:11.5px;font-weight:600;color:var(--muted);">${d.getDate()}</div>
-            ${evs.slice(0, 3).map(e => `<div class="month-ev-pill" style="background:${colorForRule(e.r)};opacity:${e.r.enabled ? 1 : 0.45};" data-edit-rule="${e.r.id}">${esc(e.r.name)}</div>`).join("")}
+            ${evs.slice(0, 3).map(e => `<div class="month-ev-pill" style="background:${colorForRule(e.r)};opacity:${e.r.enabled ? 1 : 0.45};" data-edit-rule="${e.r.id}" data-occ-date="${esc(e.occDate || "")}">${esc(e.r.name)}</div>`).join("")}
             ${evs.length > 3 ? `<div class="muted" style="font-size:10px;">+${evs.length - 3} more</div>` : ""}
           </div>`);
       }
@@ -258,7 +262,7 @@
           const wPct = 100 / Math.max(1, overlaps.length);
           const top = Math.max(0, e.sHr * pxPerHr);
           const h = Math.max(22, (e.eHr - e.sHr) * pxPerHr);
-          return `<div class="cal-event ${e.r.rule_type === "once" ? "is-once" : ""} ${e.r.enabled ? "" : "is-disabled"}" style="top:${top}px;height:${h}px;left:calc(${pos * wPct}% + 2px);width:calc(${wPct}% - 4px);background:${colorForRule(e.r)};" data-edit-rule="${e.r.id}"><div style="font-weight:700;">${e.r.rule_type === "once" ? "★ " : ""}${esc(e.r.name)}</div><div style="font-size:9.5px;opacity:0.9;">${esc(e.label)}</div></div>`;
+          return `<div class="cal-event ${e.r.rule_type === "once" ? "is-once" : ""} ${e.r.enabled ? "" : "is-disabled"}" style="top:${top}px;height:${h}px;left:calc(${pos * wPct}% + 2px);width:calc(${wPct}% - 4px);background:${colorForRule(e.r)};" data-edit-rule="${e.r.id}" data-occ-date="${esc(e.occDate || "")}"><div style="font-weight:700;">${e.r.rule_type === "once" ? "★ " : ""}${esc(e.r.name)}</div><div style="font-size:9.5px;opacity:0.9;">${esc(e.label)}</div></div>`;
         }).join("");
         const nowLine = isSameDay(d, today) ? `<div class="cal-now-line" style="top:${nowHr * pxPerHr}px;"></div>` : "";
         return `<div class="cal-day-col ${isSameDay(d, today) ? "is-today" : ""}" data-slot-date="${isoDate(d)}" data-slot-day="${(d.getDay() + 6) % 7}">${nowLine}${lanes}</div>`;
@@ -314,7 +318,7 @@
                 <span style="width:10px;height:10px;border-radius:50%;background:${colorForRule(r)};flex-shrink:0;"></span>
                 <div style="flex:1;min-width:0;cursor:pointer;" data-edit-rule="${r.id}">
                   <div style="font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:${r.enabled ? 1 : 0.5};">${esc(r.name)}</div>
-                  <div class="muted" style="font-size:10.5px;">${r.rule_type === "once" ? `Once ${(r.start_at || "").slice(0, 10)}` : `${r.start_time}–${r.end_time}`} &middot; p${r.priority}</div>
+                  <div class="muted" style="font-size:10.5px;">${r.rule_type === "once" ? `Once ${(r.start_at || "").slice(0, 10)}` : `${r.start_time}–${r.end_time}`} &middot; p${r.priority}${r.skip_dates && r.skip_dates.length ? ` &middot; ${r.skip_dates.length} skipped` : ""}</div>
                   ${(() => { const cm = O.contentMeta(r.show_id); const lbl = cm ? `${cm.kindLabel} · ${cm.name}` : (r.show_name || r.show_id); return `<div class="muted" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.85;">${esc(lbl)}</div>`; })()}
                 </div>
                 <input type="checkbox" class="yd-check" title="Enabled" data-toggle-rule="${r.id}" ${r.enabled ? "checked" : ""} />
@@ -380,7 +384,7 @@
     el.querySelectorAll("[data-edit-rule]").forEach(b => b.addEventListener("click", (e) => {
       e.stopPropagation();
       const rule = state.schedules.find(r => r.id === Number(b.dataset.editRule));
-      if (rule) openScheduleRuleModal(rule, sid, {}, isNamed ? ns.id : null);
+      if (rule) openScheduleRuleModal(rule, sid, { occurrenceDate: b.dataset.occDate || "" }, isNamed ? ns.id : null);
     }));
     el.querySelectorAll("[data-toggle-rule]").forEach(cb => cb.addEventListener("change", async (e) => {
       e.stopPropagation();
@@ -433,6 +437,7 @@
       return;
     }
     const isEdit = Boolean(rule);
+    const occDate = (prefill && prefill.occurrenceDate) || "";
     const todayStr = isoDate(new Date());
     const firstContentId = (state.shows[0] && state.shows[0].id) || (state.playlists[0] && state.playlists[0].id) || (state.media[0] && state.media[0].id) || "";
     const r = rule ? JSON.parse(JSON.stringify(rule)) : {
@@ -443,8 +448,10 @@
       start_time: prefill.start_time || "11:00", end_time: prefill.end_time || "15:00",
       start_at: prefill.start_at || `${todayStr}T09:00:00`,
       end_at: prefill.end_at || `${todayStr}T17:00:00`,
+      skip_dates: [],
       show_id: firstContentId, priority: 20, enabled: true,
     };
+    r.skip_dates = Array.isArray(r.skip_dates) ? r.skip_dates.slice() : [];
 
     const draw = () => {
       openModal({
@@ -471,6 +478,16 @@
             <div class="form-grid">
               <div class="form-field"><label>Start Time</label><input type="time" class="input" id="sr-st" value="${esc(r.start_time || "11:00")}" /></div>
               <div class="form-field"><label>End Time</label><input type="time" class="input" id="sr-en" value="${esc(r.end_time || "15:00")}" /></div>
+            </div>
+            <div class="form-field" style="margin-top:8px;">
+              <label>Skipped Dates (Exceptions)</label>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+                ${(r.skip_dates || []).length ? r.skip_dates.map(d => `<span class="pill pill-gray" style="display:inline-flex;align-items:center;gap:4px;">${esc(d)}<button type="button" data-rm-skip="${esc(d)}" style="border:none;background:none;cursor:pointer;padding:0 2px;font-weight:700;color:inherit;" title="Restore ${esc(d)}">&times;</button></span>`).join("") : `<span class="muted" style="font-size:11.5px;">No skipped dates.</span>`}
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input type="date" class="input" id="sr-add-skip-date" value="${esc(occDate || todayStr)}" style="max-width:170px;" />
+                <button type="button" class="btn btn-sm" id="sr-add-skip-btn">+ Skip Date</button>
+              </div>
             </div>
           ` : `
             <div class="form-grid">
@@ -527,6 +544,19 @@
             r.days_of_week = Array.from(s).sort();
             draw();
           }));
+          body.querySelectorAll("[data-rm-skip]").forEach(b => b.addEventListener("click", () => {
+            r.skip_dates = (r.skip_dates || []).filter(x => x !== b.dataset.rmSkip);
+            draw();
+          }));
+          const addSkipBtn = body.querySelector("#sr-add-skip-btn");
+          if (addSkipBtn) addSkipBtn.addEventListener("click", () => {
+            const val = (body.querySelector("#sr-add-skip-date").value || "").trim();
+            if (!val) return;
+            const s = new Set(r.skip_dates || []);
+            s.add(val);
+            r.skip_dates = Array.from(s).sort();
+            draw();
+          });
           ft.querySelector("#sr-cancel").addEventListener("click", closeModal);
           ft.querySelector("#sr-save").addEventListener("click", async () => {
             const payload = {
@@ -542,6 +572,7 @@
               end_time: r.rule_type === "weekly" ? body.querySelector("#sr-en").value : null,
               start_at: r.rule_type === "once" ? `${body.querySelector("#sr-sd").value}T${body.querySelector("#sr-st").value}:00` : null,
               end_at: r.rule_type === "once" ? `${body.querySelector("#sr-ed").value}T${body.querySelector("#sr-en").value}:00` : null,
+              skip_dates: r.rule_type === "weekly" ? (r.skip_dates || []) : [],
             };
             if (!payload.name) return toast("Event name required.", "err");
             if (!payload.show_id) return toast("Select a content item to schedule.", "err");
@@ -553,7 +584,38 @@
           });
           const db = ft.querySelector("#sr-del");
           if (db) db.addEventListener("click", async () => {
-            if (!(await confirmModal({ title: `Delete "${r.name}"?`, message: "Remove this event from the schedule?", confirmLabel: "Delete", danger: true }))) return;
+            if (r.rule_type === "weekly" && occDate) {
+              openModal({
+                title: `Delete "${r.name}"?`,
+                size: "sm",
+                bodyHtml: `<p style="margin:0;line-height:1.5;">This is a recurring weekly event. Do you want to delete only the <strong>${esc(occDate)}</strong> occurrence, or the entire recurring series?</p>`,
+                footerHtml: `
+                  <button type="button" class="btn btn-gray" id="sr-del-cancel">Cancel</button>
+                  <button type="button" class="btn btn-primary" id="sr-del-one">Delete Only ${esc(occDate)}</button>
+                  <button type="button" class="btn btn-danger" id="sr-del-all">Delete Entire Series</button>
+                `,
+                onMount: (_b, f2) => {
+                  f2.querySelector("#sr-del-cancel").addEventListener("click", () => draw());
+                  f2.querySelector("#sr-del-one").addEventListener("click", async () => {
+                    try {
+                      await api(`/api/schedules/${r.id}/skip-date`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date: occDate }) });
+                      closeModal(); toast(`Removed ${occDate} occurrence only`, "ok"); await loadAll();
+                    } catch (err) { toast(err.message, "err"); }
+                  });
+                  f2.querySelector("#sr-del-all").addEventListener("click", async () => {
+                    try {
+                      await api(`/api/schedules/${r.id}`, { method: "DELETE" });
+                      closeModal(); toast("Deleted entire recurring series", "ok"); await loadAll();
+                    } catch (err) { toast(err.message, "err"); }
+                  });
+                },
+              });
+              return;
+            }
+            const msg = r.rule_type === "weekly"
+              ? `Delete the entire recurring series "${r.name}" on all dates? To delete a single day, click that occurrence on the calendar or add it to Skipped Dates.`
+              : "Remove this event from the schedule?";
+            if (!(await confirmModal({ title: `Delete "${r.name}"?`, message: msg, confirmLabel: r.rule_type === "weekly" ? "Delete Entire Series" : "Delete", danger: true }))) return;
             try {
               await api(`/api/schedules/${r.id}`, { method: "DELETE" }); closeModal(); toast("Deleted event", "ok"); await loadAll();
             } catch (err) { toast(err.message, "err"); }

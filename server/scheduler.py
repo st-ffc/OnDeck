@@ -3,7 +3,7 @@
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -146,6 +146,7 @@ def _rule_matches_now(rule: Dict[str, Any], local_now: datetime) -> bool:
         return True
     if rtype == "weekly":
         days = set(rule.get("days_of_week") or [])
+        skip_dates = set(rule.get("skip_dates") or [])
         st = _parse_hhmm(rule.get("start_time") or "00:00")
         en = _parse_hhmm(rule.get("end_time") or "23:59")
         if st is None or en is None:
@@ -153,9 +154,14 @@ def _rule_matches_now(rule: Dict[str, Any], local_now: datetime) -> bool:
         cur_t = local_now.time()
         today = local_now.weekday()
         yesterday = (today - 1) % 7
+        today_iso = local_now.date().isoformat()
+        yesterday_iso = (local_now.date() - timedelta(days=1)).isoformat()
         if st <= en:
-            return today in days and st <= cur_t < en
-        return (today in days and cur_t >= st) or (yesterday in days and cur_t < en)
+            return today in days and st <= cur_t < en and today_iso not in skip_dates
+        return (
+            (today in days and cur_t >= st and today_iso not in skip_dates)
+            or (yesterday in days and cur_t < en and yesterday_iso not in skip_dates)
+        )
     return False
 
 
