@@ -4,13 +4,40 @@
 #
 # Safety guarantees:
 #   - No-op on Ethernet-only or wired devices (never touches eth0).
-#   - Never reboots the device (local cached playback stays uninterrupted).
 #   - Enforces Wi-Fi power_save off.
-#   - Escalates cleanly: log -> soft reassociate -> interface bounce + DHCP.
+#   - Escalates cleanly: log -> soft reassociate -> interface bounce + DHCP
+#     -> brcmfmac driver reload -> OPTIONAL opt-in rate-limited reboot.
+#   - Reboot is OFF by default; opt in via /etc/ondeck/wifi-watchdog.conf:
+#       ALLOW_REBOOT=1
+#       REBOOT_AFTER_FAILS=15
 # ==============================================================================
 set -u
 
 STATE_FILE="/run/ondeck-wifi-fail-count"
+CONF_FILE="/etc/ondeck/wifi-watchdog.conf"
+LAST_REBOOT_FILE="/var/lib/ondeck/last_wifi_reboot"
+
+ALLOW_REBOOT=0
+REBOOT_AFTER_FAILS=15
+MIN_UPTIME_SEC=600
+REBOOT_COOLDOWN_SEC=7200
+
+if [[ -f "$CONF_FILE" ]]; then
+  while IFS='=' read -r k v; do
+    k="${k//[[:space:]]/}"
+    v="${v//[[:space:]]/}"
+    case "$k" in
+      ALLOW_REBOOT) ALLOW_REBOOT="$v" ;;
+      REBOOT_AFTER_FAILS)
+        case "$v" in ''|*[!0-9]*) ;; *) REBOOT_AFTER_FAILS="$v" ;; esac
+        ;;
+    esac
+  done < <(grep -E '^[[:space:]]*(ALLOW_REBOOT|REBOOT_AFTER_FAILS)=' "$CONF_FILE" 2>/dev/null || true)
+fi
+
+if [[ "$REBOOT_AFTER_FAILS" -lt 6 ]]; then
+  REBOOT_AFTER_FAILS=6
+fi
 
 # Skip if wlan0 doesn't exist
 if [[ ! -d /sys/class/net/wlan0 ]]; then
@@ -86,14 +113,58 @@ hard_bounce() {
   fi
 }
 
+driver_reload() {
+  if grep -q '^brcmfmac ' /proc/modules 2>/dev/null && command -v modprobe >/dev/null 2>&1; then
+    logger -t ondeck-wifi-watchdog "wlan0 unreachable (fail=${FAILS}, gw=${GW:-none}): reloading brcmfmac kernel driver"
+    ip link set wlan0 down >/dev/null 2>&1 || true
+    sleep 1
+    modprobe -r brcmfmac >/dev/null 2>&1 || true
+    sleep 2
+    modprobe brcmfmac >/dev/null 2>&1 || true
+    sleep 4
+    hard_bounce
+  else
+    hard_bounce
+  fi
+}
+
+maybe_last_resort_reboot() {
+  if [[ "$ALLOW_REBOOT" != "1" ]]; then
+    return 0
+  fi
+  local up_sec now_ts last_ts
+  up_sec="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+  if [[ "$up_sec" -lt "$MIN_UPTIME_SEC" ]]; then
+    logger -t ondeck-wifi-watchdog "Skipping reboot (uptime=${up_sec}s < ${MIN_UPTIME_SEC}s)"
+    return 0
+  fi
+  now_ts="$(date +%s)"
+  last_ts=0
+  if [[ -f "$LAST_REBOOT_FILE" ]]; then
+    last_ts="$(cat "$LAST_REBOOT_FILE" 2>/dev/null || echo 0)"
+  fi
+  case "$last_ts" in ''|*[!0-9]*) last_ts=0 ;; esac
+  if [[ $((now_ts - last_ts)) -lt "$REBOOT_COOLDOWN_SEC" ]]; then
+    logger -t ondeck-wifi-watchdog "Skipping reboot (cooldown active, last=${last_ts})"
+    return 0
+  fi
+  mkdir -p /var/lib/ondeck 2>/dev/null || true
+  echo "$now_ts" > "$LAST_REBOOT_FILE" 2>/dev/null || true
+  logger -t ondeck-wifi-watchdog "wlan0 unreachable for ${FAILS} checks; ALLOW_REBOOT=1 -> rebooting"
+  sync
+  /sbin/reboot
+}
+
 if [[ "$FAILS" -eq 1 ]]; then
   logger -t ondeck-wifi-watchdog "wlan0 gateway ping failed (fail=1, gw=${GW:-none}); monitoring."
 elif [[ "$FAILS" -eq 2 ]]; then
   soft_reassociate
-elif [[ "$FAILS" -eq 4 ]]; then
+elif [[ "$FAILS" -eq 4 || "$FAILS" -eq 6 ]]; then
   hard_bounce
-elif [[ "$FAILS" -ge 6 && $((FAILS % 3)) -eq 0 ]]; then
-  hard_bounce
+elif [[ "$FAILS" -ge "$REBOOT_AFTER_FAILS" && "$ALLOW_REBOOT" = "1" ]]; then
+  maybe_last_resort_reboot
+elif [[ "$FAILS" -ge 8 && $((FAILS % 4)) -eq 0 ]]; then
+  driver_reload
 fi
 
 exit 0

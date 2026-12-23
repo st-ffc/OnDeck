@@ -128,11 +128,15 @@
     if (state.editingMediaId) { renderMediaDetail(el); return; }
 
     const q = state.mediaSearch.trim().toLowerCase();
+    const selFolder = state.mediaFolder || "__all__";
     let list = state.media.filter(m => {
       if (state.mediaType && m.type !== state.mediaType) return false;
+      if (selFolder === "__unfiled__" && (m.folder || "")) return false;
+      if (selFolder !== "__all__" && selFolder !== "__unfiled__" && (m.folder || "") !== selFolder) return false;
       if (state.mediaExpiredOnly && !isMediaExpired(m)) return false;
+      if (state.mediaUnusedOnly && (m.usage_count ?? playlistUsageCount(m.id)) > 0) return false;
       if (!q) return true;
-      return [m.name, m.id, m.url].join(" ").toLowerCase().includes(q);
+      return [m.name, m.id, m.url, m.folder, (m.tags || []).join(" ")].join(" ").toLowerCase().includes(q);
     });
     list = list.slice().sort((a, b) => {
       if (state.mediaSort === "size") return (b.bytes || 0) - (a.bytes || 0);
@@ -143,6 +147,11 @@
 
     const addLabel = state.mediaType === "image" ? "Add Image" : state.mediaType === "video" ? "Add Video" : state.mediaType === "url" ? "Add Web Page" : "Add Media";
     const expCount = state.media.filter(isMediaExpired).length;
+    const unusedList = state.media.filter(m => (m.usage_count ?? playlistUsageCount(m.id)) === 0);
+    const unusedCount = unusedList.length;
+    const unusedBytes = unusedList.reduce((acc, m) => acc + (Number(m.bytes) || 0), 0);
+    const folderList = Array.isArray(state.mediaFolders) ? state.mediaFolders : [];
+    const unfiledCnt = state.media.filter(m => !(m.folder || "")).length;
     const allChecked = list.length > 0 && list.every(m => state.mediaSelected.has(m.id));
     const selCount = state.mediaSelected.size;
 
@@ -182,7 +191,7 @@
                     <td><span class="pill pill-gray">${esc(m.type)}</span></td>
                     <td class="muted">${m.type === "url" ? esc((m.url || "").replace(/^https?:\/\//, "").slice(0, 28)) : `${m.duration ? fmtDur(m.duration) + " · " : ""}${fmtBytes(m.bytes)}`}</td>
                     <td class="muted">${esc(shortDate(m.created_at))}</td>
-                    <td class="muted">${useCnt} playlist(s)</td>
+                    <td><button type="button" class="orange-link" data-usage-mid="${esc(m.id)}">${(m.usage_count ?? useCnt) > 0 ? `${m.usage_count ?? useCnt} ref(s)` : `<span class="muted">Unused</span>`}</button></td>
                     <td style="text-align:right;">
                       <div class="action-menu-wrap">
                         <button type="button" class="btn-icon-dots" data-menu-toggle>&#8942;</button>
@@ -241,6 +250,7 @@
         <div class="toolbar-left">
           <div class="search-wrap"><input type="search" class="input" id="med-search" placeholder="Search media..." value="${esc(state.mediaSearch)}" style="width:240px;" />${O.searchIconSvg()}</div>
           <button type="button" class="filter-pill ${state.mediaExpiredOnly ? "active" : ""}" id="med-exp-toggle">Expired (${expCount})</button>
+          <button type="button" class="filter-pill ${state.mediaUnusedOnly ? "active" : ""}" id="med-unused-toggle" title="Unused across playlists, layouts, schedules, and screens">Unused (${unusedCount}${unusedBytes ? ` · ${fmtBytes(unusedBytes)}` : ""})</button>
         </div>
         <div class="toolbar-right">
           <select class="select" id="med-sort">
@@ -262,6 +272,14 @@
           `<button type="button" class="filter-pill ${state.mediaType === t ? "active" : ""}" data-mt="${t}">${l}</button>`).join("")}
       </div>
 
+      <div class="filter-pills" style="margin-top:6px;align-items:center;">
+        <span class="muted" style="font-size:11.5px;margin-right:4px;">Folders:</span>
+        <button type="button" class="filter-pill ${selFolder === "__all__" ? "active" : ""}" data-mfolder="__all__">All</button>
+        <button type="button" class="filter-pill ${selFolder === "__unfiled__" ? "active" : ""}" data-mfolder="__unfiled__">Unfiled (${unfiledCnt})</button>
+        ${folderList.map(f => `<span style="display:inline-flex;align-items:center;gap:2px;"><button type="button" class="filter-pill ${selFolder === f.name ? "active" : ""}" data-mfolder="${esc(f.name)}">${esc(f.name)} (${f.count || 0})</button>${selFolder === f.name ? `<button type="button" class="btn btn-sm btn-ghost" data-del-folder="${esc(f.name)}" title="Delete folder (keeps media)" style="padding:2px 4px;color:var(--red);">&times;</button>` : ""}</span>`).join("")}
+        <button type="button" class="btn btn-sm" id="med-new-folder">+ Folder</button>
+      </div>
+
       ${bodyHtml}
 
       <div class="bottom-action-bar">
@@ -271,6 +289,7 @@
             <button type="button" class="btn" data-menu-toggle data-menu-dir="up" ${selCount === 0 ? "disabled" : ""}>Actions${selCount ? ` (${selCount})` : ""}</button>
             <div class="action-menu-dropdown align-left open-up hidden">
               <button type="button" class="action-menu-item" data-mbulk="addpl">Add to Playlist...</button>
+              <button type="button" class="action-menu-item" data-mbulk="movefolder">Move to Folder...</button>
               <div class="action-menu-divider"></div>
               <button type="button" class="action-menu-item danger" data-mbulk="delete">Delete Selected</button>
             </div>
@@ -288,6 +307,48 @@
       if (pos !== null) inp.setSelectionRange(pos, pos);
     });
     el.querySelector("#med-exp-toggle").addEventListener("click", () => { state.mediaExpiredOnly = !state.mediaExpiredOnly; renderMedia(); });
+    el.querySelector("#med-unused-toggle").addEventListener("click", () => { state.mediaUnusedOnly = !state.mediaUnusedOnly; renderMedia(); });
+    el.querySelectorAll("[data-mfolder]").forEach(b => b.addEventListener("click", () => { state.mediaFolder = b.dataset.mfolder; renderMedia(); }));
+    const nfBtn = el.querySelector("#med-new-folder");
+    if (nfBtn) nfBtn.addEventListener("click", async () => {
+      openModal({
+        title: "New Media Folder",
+        size: "sm",
+        bodyHtml: `<div class="form-field"><label>Folder Name</label><input class="input" id="nf-name" placeholder="e.g. Buffet, Holidays, Slot Promos" maxlength="64" /></div>`,
+        footerHtml: `<button type="button" class="btn btn-gray" id="nf-cancel">Cancel</button><button type="button" class="btn btn-primary" id="nf-create">Create Folder</button>`,
+        onMount: (b, f) => {
+          const inp = b.querySelector("#nf-name"); inp.focus();
+          f.querySelector("#nf-cancel").addEventListener("click", closeModal);
+          f.querySelector("#nf-create").addEventListener("click", async () => {
+            const name = inp.value.trim(); if (!name) return;
+            try { await api("/api/media-folders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }); closeModal(); state.mediaFolder = name; toast(`Created folder "${name}"`, "ok"); await loadAll(); }
+            catch (err) { toast(err.message, "err"); }
+          });
+        },
+      });
+    });
+    el.querySelectorAll("[data-del-folder]").forEach(b => b.addEventListener("click", async () => {
+      const fn = b.dataset.delFolder;
+      if (!(await confirmModal({ title: `Delete folder "${fn}"?`, message: "Media inside this folder will be moved to Unfiled (nothing is deleted).", confirmLabel: "Delete Folder" }))) return;
+      try { await api(`/api/media-folders/${encodeURIComponent(fn)}`, { method: "DELETE" }); state.mediaFolder = "__all__"; toast(`Deleted folder "${fn}"`, "ok"); await loadAll(); }
+      catch (err) { toast(err.message, "err"); }
+    }));
+    el.querySelectorAll("[data-usage-mid]").forEach(b => b.addEventListener("click", async () => {
+      const mid = b.dataset.usageMid;
+      try {
+        const u = await api(`/api/media/${encodeURIComponent(mid)}/usage`);
+        const sec = (lbl, arr) => arr && arr.length ? `<div style="margin-bottom:10px;"><strong>${lbl} (${arr.length})</strong><ul style="margin:4px 0 0 18px;">${arr.map(x => `<li>${esc(x.name || x.id)}</li>`).join("")}</ul></div>` : "";
+        const html = u.total_refs
+          ? sec("Playlists", u.playlists) + sec("Layouts", u.shows) + sec("Schedule Rules", u.schedules) + sec("Screens", u.screens) + sec("Active Takeovers", u.takeovers)
+          : `<div class="muted">This media asset is not currently referenced anywhere and is safe to delete.</div>`;
+        openModal({
+          title: `Where Used — ${u.name}`,
+          bodyHtml: html,
+          footerHtml: `<button type="button" class="btn btn-primary" id="wu-close">Close</button>`,
+          onMount: (_b, f) => f.querySelector("#wu-close").addEventListener("click", closeModal),
+        });
+      } catch (err) { toast(err.message, "err"); }
+    }));
     el.querySelector("#med-sort").addEventListener("change", (e) => { state.mediaSort = e.target.value; renderMedia(); });
     el.querySelector("#med-mode-list").addEventListener("click", () => { state.mediaViewMode = "list"; renderMedia(); });
     el.querySelector("#med-mode-grid").addEventListener("click", () => { state.mediaViewMode = "grid"; renderMedia(); });
@@ -309,6 +370,24 @@
     el.querySelectorAll("[data-mbulk]").forEach(item => item.addEventListener("click", async () => {
       const ids = Array.from(state.mediaSelected); closeAllActionMenus(); if (!ids.length) return;
       if (item.dataset.mbulk === "addpl") return openAddToPlaylistModal(ids);
+      if (item.dataset.mbulk === "movefolder") {
+        const fopts = (state.mediaFolders || []).map(f => `<option value="${esc(f.name)}">${esc(f.name)}</option>`).join("");
+        openModal({
+          title: `Move ${ids.length} item(s) to Folder`,
+          size: "sm",
+          bodyHtml: `<div class="form-field"><label>Folder</label><select class="select" id="mf-sel"><option value="">(Unfiled)</option>${fopts}</select></div>`,
+          footerHtml: `<button type="button" class="btn btn-gray" id="mf-cancel">Cancel</button><button type="button" class="btn btn-primary" id="mf-go">Move</button>`,
+          onMount: (b, f) => {
+            f.querySelector("#mf-cancel").addEventListener("click", closeModal);
+            f.querySelector("#mf-go").addEventListener("click", async () => {
+              const folder = b.querySelector("#mf-sel").value;
+              try { await api("/api/media/bulk-move", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ media_ids: ids, folder }) }); closeModal(); state.mediaSelected.clear(); toast(`Moved ${ids.length} item(s) to ${folder || "Unfiled"}`, "ok"); await loadAll(); }
+              catch (err) { toast(err.message, "err"); }
+            });
+          },
+        });
+        return;
+      }
       const ok = await confirmModal({ title: `Delete ${ids.length} media item(s)?`, message: "Items used in playlists will be removed from those playlists as well.", confirmLabel: `Delete ${ids.length}`, danger: true });
       if (!ok) return;
       try {
@@ -343,6 +422,8 @@
         id: m.id,
         name: m.name || "",
         url: m.url || "",
+        folder: m.folder || "",
+        tags_text: (m.tags || []).join(", "),
         avail_enabled: Boolean(m.valid_after || m.valid_before || (m.valid_slots && m.valid_slots.length)),
         from_local: isoToLocalInput(m.valid_after),
         to_local: isoToLocalInput(m.valid_before),
@@ -366,6 +447,8 @@
       tabHtml = `
         <div class="yd-form-row"><div class="yd-form-label">Name*</div><input class="input" id="md-name" value="${esc(d.name)}" /></div>
         ${m.type === "url" ? `<div class="yd-form-row"><div class="yd-form-label">Web Page URL*</div><input class="input" id="md-url" value="${esc(d.url)}" /></div>` : ""}
+        <div class="yd-form-row"><div class="yd-form-label">Folder</div><input class="input" id="md-folder" list="md-folder-list" value="${esc(d.folder || "")}" placeholder="(Unfiled)" /><datalist id="md-folder-list">${(state.mediaFolders || []).map(f => `<option value="${esc(f.name)}"></option>`).join("")}</datalist></div>
+        <div class="yd-form-row"><div class="yd-form-label">Tags</div><input class="input" id="md-tags" value="${esc(d.tags_text || "")}" placeholder="comma-separated, e.g. buffet, holiday" /></div>
         <div class="yd-form-row"><div class="yd-form-label">Media ID</div><div><code>${esc(m.id)}</code></div></div>
         <div class="yd-form-row"><div class="yd-form-label">Type</div><div><span class="pill pill-gray">${esc(m.type)}</span></div></div>
       `;
@@ -446,6 +529,8 @@
     const saveMedia = async () => {
       const payload = {
         name: d.name.trim() || m.name,
+        folder: (d.folder || "").trim(),
+        tags: String(d.tags_text || "").split(",").map(s => s.trim()).filter(Boolean),
         valid_after: d.avail_enabled ? localInputToIso(d.from_local) : null,
         valid_before: (d.avail_enabled && !d.non_expiring) ? localInputToIso(d.to_local) : null,
         valid_slots: (d.avail_enabled && d.slots.length) ? d.slots : null,
@@ -466,6 +551,8 @@
     el.querySelectorAll("[data-mtab]").forEach(b => b.addEventListener("click", () => { state.mediaTab = b.dataset.mtab; renderMediaDetail(el); }));
     const nEl = el.querySelector("#md-name"); if (nEl) nEl.addEventListener("input", () => { d.name = nEl.value; });
     const uEl = el.querySelector("#md-url"); if (uEl) uEl.addEventListener("input", () => { d.url = uEl.value; });
+    const fEl = el.querySelector("#md-folder"); if (fEl) fEl.addEventListener("input", () => { d.folder = fEl.value; });
+    const tEl = el.querySelector("#md-tags"); if (tEl) tEl.addEventListener("input", () => { d.tags_text = tEl.value; });
     const aEn = el.querySelector("#md-avail-en"); if (aEn) aEn.addEventListener("change", () => { d.avail_enabled = aEn.checked; renderMediaDetail(el); });
     const fr = el.querySelector("#md-from"); if (fr) fr.addEventListener("change", () => { d.from_local = fr.value; });
     const to = el.querySelector("#md-to"); if (to) to.addEventListener("change", () => { d.to_local = to.value; });
@@ -502,6 +589,10 @@
               <input type="file" id="am-file-input" multiple accept=".mp4,.webm,.mov,.jpg,.jpeg,.png,.webp,.gif" class="hidden" />
             </div>
             <div id="am-file-list" style="margin-top:10px;"></div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+              <div class="form-field" style="margin:0;flex:1;min-width:160px;"><label>Folder (optional)</label><input class="input" id="am-folder" list="am-folder-list" value="${esc(state.mediaFolder && !state.mediaFolder.startsWith("__") ? state.mediaFolder : "")}" placeholder="(Unfiled)" /><datalist id="am-folder-list">${(state.mediaFolders || []).map(f => `<option value="${esc(f.name)}"></option>`).join("")}</datalist></div>
+              <label class="day-check" style="margin-top:16px;"><input type="checkbox" id="am-opt" checked /> Auto-optimize for signage (cap 1080p &amp; compress)</label>
+            </div>
           ` : `
             <div class="form-field"><label>Web Page URL*</label><input class="input" id="am-url-val" placeholder="https://signage.example.com/dashboard" /></div>
             <div class="form-field"><label>Name</label><input class="input" id="am-url-name" placeholder="Auto-filled from URL if left blank" /></div>
@@ -531,11 +622,19 @@
               const created = [];
               if (activeTab === "upload") {
                 if (!files.length) return toast("Select at least one file.", "err");
+                const folderVal = (body.querySelector("#am-folder").value || "").trim();
+                const optVal = body.querySelector("#am-opt").checked;
+                let savedBytes = 0;
                 for (const f of files) {
-                  const fd = new FormData(); fd.append("file", f);
-                  created.push(await api("/api/media/upload", { method: "POST", body: fd }));
+                  const fd = new FormData();
+                  fd.append("file", f);
+                  fd.append("folder", folderVal);
+                  fd.append("optimize", optVal ? "true" : "false");
+                  const res = await api("/api/media/upload", { method: "POST", body: fd });
+                  if (res.optimized && res.original_bytes > res.bytes) savedBytes += (res.original_bytes - res.bytes);
+                  created.push(res);
                 }
-                toast(`Uploaded ${created.length} file(s)`, "ok");
+                toast(`Uploaded ${created.length} file(s)${savedBytes > 0 ? ` — saved ${fmtBytes(savedBytes)} via auto-optimize!` : ""}`, "ok");
               } else {
                 const url = body.querySelector("#am-url-val").value.trim();
                 let name = body.querySelector("#am-url-name").value.trim();
@@ -851,6 +950,10 @@
                   <input type="text" inputmode="numeric" class="ple-dur" data-idx="${idx}" value="${esc(dispVal)}" placeholder="${esc(ph)}" />
                   <button type="button" data-dstep="${idx}:1">+</button>
                 </div>
+                <div style="display:flex;gap:3px;margin-top:4px;font-size:10px;" title="Optional promo start / end date">
+                  <input type="date" class="input ple-vf" data-idx="${idx}" value="${esc((it.valid_from || "").slice(0, 10))}" style="padding:1px 2px;font-size:9.5px;width:50%;" title="Visible from date" />
+                  <input type="date" class="input ple-vu" data-idx="${idx}" value="${esc((it.valid_until || "").slice(0, 10))}" style="padding:1px 2px;font-size:9.5px;width:50%;" title="Visible until date" />
+                </div>
               </div>`;
           }).join("") : `<div class="muted" style="padding:36px;width:100%;text-align:center;">Drag media from the library below or click <strong>+ Insert</strong>.</div>`}
         </div>
@@ -894,7 +997,7 @@
               const m = mediaMap[it.media_id] || {};
               const ph = m.type === "video" ? "Full" : (m.type === "url" ? "15s" : "10s");
               const dispVal = it.duration > 0 ? `${it.duration}s` : (m.type === "url" ? "15s" : (m.type === "image" ? "10s" : ""));
-              return `<div class="pl-row" draggable="true" data-seq-idx="${idx}"><div class="pl-row-thumb">${m.type === "url" ? "URL" : (m.id ? `<img src="/media/${encodeURIComponent(m.id)}/thumb" />` : "?")}</div><div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:12.5px;">${esc(m.name || it.media_id)}</div></div><input type="text" inputmode="numeric" class="input ple-dur" data-idx="${idx}" value="${esc(dispVal)}" placeholder="${esc(ph)}" style="width:66px;padding:3px 6px;text-align:center;" /><button type="button" class="btn btn-sm btn-danger" data-rm="${idx}">&times;</button></div>`;
+              return `<div class="pl-row" draggable="true" data-seq-idx="${idx}"><div class="pl-row-thumb">${m.type === "url" ? "URL" : (m.id ? `<img src="/media/${encodeURIComponent(m.id)}/thumb" />` : "?")}</div><div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:12.5px;">${esc(m.name || it.media_id)}</div><div style="display:flex;gap:4px;margin-top:3px;align-items:center;"><span class="muted" style="font-size:10px;">From</span><input type="date" class="input ple-vf" data-idx="${idx}" value="${esc((it.valid_from || "").slice(0, 10))}" style="padding:1px 4px;font-size:10.5px;" /><span class="muted" style="font-size:10px;">Until</span><input type="date" class="input ple-vu" data-idx="${idx}" value="${esc((it.valid_until || "").slice(0, 10))}" style="padding:1px 4px;font-size:10.5px;" /></div></div><input type="text" inputmode="numeric" class="input ple-dur" data-idx="${idx}" value="${esc(dispVal)}" placeholder="${esc(ph)}" style="width:66px;padding:3px 6px;text-align:center;" /><button type="button" class="btn btn-sm btn-danger" data-rm="${idx}">&times;</button></div>`;
             }).join("")}
           </div>
         </div>
@@ -1024,6 +1127,16 @@
     el.querySelectorAll("[data-ptype]").forEach(b => b.addEventListener("click", () => { state.pickerType = b.dataset.ptype; renderPlaylistEditor(el); }));
     el.querySelectorAll("[data-add-mid]").forEach(b => b.addEventListener("click", () => pushItem(b.dataset.addMid)));
     el.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", () => { draft.items.splice(Number(b.dataset.rm), 1); renderPlaylistEditor(el); }));
+    el.querySelectorAll(".ple-vf").forEach(inp => inp.addEventListener("change", () => {
+      const idx = Number(inp.dataset.idx);
+      if (!draft.items[idx]) return;
+      if (inp.value) draft.items[idx].valid_from = inp.value; else delete draft.items[idx].valid_from;
+    }));
+    el.querySelectorAll(".ple-vu").forEach(inp => inp.addEventListener("change", () => {
+      const idx = Number(inp.dataset.idx);
+      if (!draft.items[idx]) return;
+      if (inp.value) draft.items[idx].valid_until = inp.value; else delete draft.items[idx].valid_until;
+    }));
     el.querySelectorAll(".ple-dur").forEach(inp => {
       const idx = Number(inp.dataset.idx);
       const getMt = () => {

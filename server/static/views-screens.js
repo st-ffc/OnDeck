@@ -37,6 +37,9 @@
       if (state.screenStatusFilter === "offline" && s.status === "online") return false;
       if ((state.screenStatusFilter === "ondeck" || state.screenStatusFilter === "selfhosted") && !["ondeck", "selfhosted"].includes(s.player_mode)) return false;
       if (state.screenStatusFilter === "yodeck" && ["ondeck", "selfhosted"].includes(s.player_mode)) return false;
+      if (state.screenStatusFilter === "weak_wifi" && !((s.telemetry || {}).wifi_rssi_dbm != null && s.telemetry.wifi_rssi_dbm < -75)) return false;
+      if (state.screenStatusFilter === "hot_disk" && !(((s.telemetry || {}).cpu_temp_c >= 75) || ((s.telemetry || {}).disk_used_pct >= 85))) return false;
+      if (state.screenStatusFilter === "hdmi_off" && !((s.telemetry || {}).hdmi_connected === false && s.status === "online")) return false;
       if (state.screenTagFilter && !(s.tags || []).includes(state.screenTagFilter)) return false;
       if (!q) return true;
       return [s.name, s.ip, s.id, (s.groups || []).join(" "), (s.tags || []).join(" "), s.active_show_name].join(" ").toLowerCase().includes(q);
@@ -355,6 +358,7 @@
                 ${cols.uptime ? `<th>Uptime</th>` : ""}
                 ${cols.resolution ? `<th class="sortable" data-ssort="resolution">Resolution${arrow("resolution")}</th>` : ""}
                 ${cols.mode ? `<th>Mode</th>` : ""}
+                <th>Health</th>
                 ${cols.tags ? `<th>Tags</th>` : ""}
                 <th style="width:52px;text-align:right;">Actions</th>
               </tr>
@@ -379,6 +383,7 @@
                     ${cols.uptime ? `<td class="muted">${esc(fmtUptime(s.uptime))}</td>` : ""}
                     ${cols.resolution ? `<td>${esc(s.resolution || "1920x1080")}</td>` : ""}
                     ${cols.mode ? `<td><span class="pill ${["ondeck", "selfhosted"].includes(s.player_mode) ? "pill-blue" : "pill-gray"}">${esc(s.player_mode)}</span></td>` : ""}
+                    <td>${(O.healthChipsFor && O.healthChipsFor(s)) || `<span class="muted">—</span>`}</td>
                     ${cols.tags ? `<td>${(s.tags || []).map(t => `<span class="tag-chip">${esc(t)}</span>`).join(" ") || `<span class="muted">—</span>`}</td>` : ""}
                     <td style="text-align:right;">
                       <div class="action-menu-wrap">
@@ -455,6 +460,9 @@
             <option value="offline" ${state.screenStatusFilter === "offline" ? "selected" : ""}>Offline / Standby</option>
             <option value="ondeck" ${state.screenStatusFilter === "ondeck" ? "selected" : ""}>OnDeck Mode</option>
             <option value="yodeck" ${state.screenStatusFilter === "yodeck" ? "selected" : ""}>Yodeck Legacy</option>
+            <option value="weak_wifi" ${state.screenStatusFilter === "weak_wifi" ? "selected" : ""}>Weak Wi-Fi (&lt;-75 dBm)</option>
+            <option value="hot_disk" ${state.screenStatusFilter === "hot_disk" ? "selected" : ""}>Hot / Low Disk</option>
+            <option value="hdmi_off" ${state.screenStatusFilter === "hdmi_off" ? "selected" : ""}>HDMI Disconnected</option>
           </select>
           <button type="button" class="btn" id="scr-export-btn">Export</button>
           <div class="action-menu-wrap">
@@ -483,11 +491,18 @@
             <button type="button" class="btn" id="scr-bulk-btn" data-menu-toggle data-menu-dir="up" ${selCount === 0 ? "disabled" : ""}>Actions${selCount ? ` (${selCount})` : ""}</button>
             <div class="action-menu-dropdown align-left open-up hidden">
               ${isMIS() ? `
+                <button type="button" class="action-menu-item" data-bulk-act="push">Push to Selected</button>
+                <button type="button" class="action-menu-item" data-bulk-act="reload_player">Reload Player</button>
                 <button type="button" class="action-menu-item" data-bulk-act="display_on">Turn screen On</button>
                 <button type="button" class="action-menu-item" data-bulk-act="display_off">Turn screen Off</button>
                 <button type="button" class="action-menu-item" data-bulk-act="reboot">Reboot Player</button>
                 <button type="button" class="action-menu-item" data-bulk-act="shutdown">Shutdown</button>
                 <button type="button" class="action-menu-item" data-bulk-act="clear_cache">Clear Cache</button>
+                <div class="action-menu-divider"></div>
+                <button type="button" class="action-menu-item" data-bulk-act="switch_ondeck">Switch Mode &rarr; OnDeck</button>
+                <button type="button" class="action-menu-item" data-bulk-act="switch_yodeck">Switch Mode &rarr; Yodeck</button>
+                <button type="button" class="action-menu-item" data-bulk-act="watchdog_on">Watchdog Auto-Reboot: ON</button>
+                <button type="button" class="action-menu-item" data-bulk-act="watchdog_off">Watchdog Auto-Reboot: OFF</button>
                 <div class="action-menu-divider"></div>
                 <button type="button" class="action-menu-item" data-bulk-act="edit">Edit Selected...</button>
                 <button type="button" class="action-menu-item" data-bulk-act="move">Move to Group...</button>
@@ -609,6 +624,36 @@
         } catch (err) { toast(`Delete failed: ${err.message}`, "err"); }
         return;
       }
+      if (["switch_ondeck", "switch_yodeck", "watchdog_on", "watchdog_off", "reload_player", "display_on", "display_off", "reboot"].includes(act) && isMIS()) {
+        const labelMap = {
+          switch_ondeck: "Switch to OnDeck", switch_yodeck: "Switch to Yodeck",
+          watchdog_on: "Enable Watchdog Auto-Reboot", watchdog_off: "Disable Watchdog Auto-Reboot",
+          reload_player: "Reload Player", display_on: "Turn screen On", display_off: "Turn screen Off", reboot: "Reboot",
+        };
+        const ok = await confirmModal({ title: `${labelMap[act]} on ${ids.length} screen(s)?`, message: `Run this bulk action across the ${ids.length} selected screen(s).`, confirmLabel: "Run Bulk Action" });
+        if (!ok) return;
+        const payload = {
+          screen_ids: ids,
+          action: act.startsWith("watchdog_") ? "set_watchdog" : act,
+        };
+        if (act === "watchdog_on") payload.watchdog_allow_reboot = true;
+        if (act === "watchdog_off") payload.watchdog_allow_reboot = false;
+        try {
+          const res = await api("/api/screens/bulk-action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          const fails = (res.results || []).filter(r => !r.ok);
+          toast(`${labelMap[act]}: ${res.succeeded}/${res.total} succeeded${fails.length ? ` (${fails.length} failed)` : ""}`, fails.length ? "err" : "ok");
+          if (fails.length) {
+            openModal({
+              title: `Bulk Action Results (${res.succeeded}/${res.total})`,
+              bodyHtml: `<table class="yd-table"><thead><tr><th>Screen</th><th>Status</th><th>Detail</th></tr></thead><tbody>${res.results.map(r => `<tr><td>${esc(r.name)}</td><td><span class="pill ${r.ok ? "pill-green" : "pill-red"}">${r.ok ? "OK" : "FAIL"}</span></td><td class="muted">${esc(r.detail || "")}</td></tr>`).join("")}</tbody></table>`,
+              footerHtml: `<button type="button" class="btn btn-primary" id="ba-close">Close</button>`,
+              onMount: (_b, f) => f.querySelector("#ba-close").addEventListener("click", closeModal),
+            });
+          }
+          await loadAll();
+        } catch (err) { toast(`Bulk action failed: ${err.message}`, "err"); }
+        return;
+      }
       const warn = act === "shutdown" ? "Physical power-cycle is required to turn Raspberry Pis back on after shutdown." : "";
       const ok = await confirmModal({ title: `Run "${act}" on ${ids.length} screen(s)?`, message: `This command will be sent to all selected players with an active IP address.`, warning: warn, confirmLabel: "Run Command", danger: act === "shutdown" });
       if (!ok) return;
@@ -628,7 +673,7 @@
     const sc = state.screens.find(s => s.id === state.selectedScreenId);
     if (!sc) { state.selectedScreenId = null; renderScreens(); return; }
     const mis = isMIS();
-    if (!mis && state.screenTab !== "basic") state.screenTab = "basic";
+    if (!mis && !["basic", "working_hours"].includes(state.screenTab)) state.screenTab = "basic";
 
     if (!state.screenDraft || state.screenDraft.id !== sc.id) {
       const nc = sc.network_config || {};
@@ -661,6 +706,8 @@
         wifi_hidden: Boolean(nc.wifi_hidden),
         wifi_5ghz: nc.wifi_5ghz !== false,
         ntp_servers: nc.ntp_servers || "",
+        working_hours: JSON.parse(JSON.stringify(sc.working_hours || { enabled: false, windows: [] })),
+        watchdog_allow_reboot: Boolean(sc.watchdog_allow_reboot),
         _wifiTouched: false,
         _rotTouched: false,
       };
@@ -720,7 +767,7 @@
       return `<option value="${esc(v)}" ${curRes === v ? "selected" : ""}>${esc(lbl)}${edid}</option>`;
     }).join("") + (extraModes.length ? `<optgroup label="Additional Modes">${extraModes.map(m => `<option value="${esc(m)}" ${curRes === m ? "selected" : ""}>${esc(m)}${xrandrModes.includes(m) ? " ✓" : ""}</option>`).join("")}</optgroup>` : "");
 
-    const tabs = [["basic", "ⓘ Basic"]];
+    const tabs = [["basic", "ⓘ Basic"], ["working_hours", "🕒 Working Hours"]];
     if (mis) tabs.push(["network", "📶 Network"], ["display", "🔊 Sound/Display"], ["status", "○ Status"], ["advanced", "🔧 Advanced"]);
 
     let tabPanelHtml = "";
@@ -760,6 +807,34 @@
             <button type="button" class="btn btn-sm" id="sd-open-sched">Open Schedule Calendar &rarr;</button>
           </div>
         </div>
+      `;
+    } else if (state.screenTab === "working_hours") {
+      const wh = draft.working_hours || { enabled: false, windows: [] };
+      const wins = Array.isArray(wh.windows) ? wh.windows : [];
+      tabPanelHtml = `
+        <div class="yd-section-title">Scheduled Display Power (Working Hours)</div>
+        <div class="muted" style="margin-bottom:12px;">Automatically turn this TV's HDMI output ON and OFF on a schedule. Emergency alerts always wake the display back ON. ${sc.working_hours_source && sc.working_hours_source.startsWith("group:") ? `Currently inheriting from <strong>${esc(sc.working_hours_source.slice(6))}</strong>.` : ""}</div>
+        <div class="yd-form-row">
+          <div class="yd-form-label">Enable Schedule</div>
+          <label class="toggle-switch"><input type="checkbox" id="sd-wh-en" ${wh.enabled ? "checked" : ""} /><span class="toggle-track"></span><span class="muted">${wh.enabled ? "Display follows schedule below" : "Always ON (24/7)"}</span></label>
+        </div>
+        ${wh.enabled ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px;">
+            <button type="button" class="btn btn-sm" id="sd-wh-preset-daily">Preset: Daily 7am–11pm</button>
+            <button type="button" class="btn btn-sm" id="sd-wh-preset-wkday">Preset: Weekdays 8am–6pm</button>
+            <button type="button" class="btn btn-sm" id="sd-wh-add">+ Add Window</button>
+          </div>
+          ${wins.length ? wins.map((w, i) => `
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px;border:1px solid var(--border);border-radius:6px;background:var(--surface-soft);margin-bottom:8px;">
+              <div class="day-btn-group">
+                ${["M", "T", "W", "T", "F", "S", "S"].map((ltr, di) => `<button type="button" class="day-btn ${(w.days || []).includes(di) ? "active" : ""}" data-wh-day="${i}:${di}">${ltr}</button>`).join("")}
+              </div>
+              <input type="time" class="input sd-wh-st" data-i="${i}" value="${esc(w.start || "07:00")}" />
+              <span class="muted">to</span>
+              <input type="time" class="input sd-wh-en" data-i="${i}" value="${esc(w.end || "23:00")}" />
+              <button type="button" class="btn btn-sm btn-danger" style="margin-left:auto;" data-wh-rm="${i}">&times;</button>
+            </div>`).join("") : `<div class="muted">No windows added — click a preset or "+ Add Window".</div>`}
+        ` : ""}
       `;
     } else if (state.screenTab === "network") {
       // DEDICATED NETWORK TAB — DHCP ONLY, NO MANUAL EDITABLE IP INPUT!
@@ -975,12 +1050,20 @@
           <button type="button" class="btn btn-sm" id="sd-pm-yodeck" ${hasIp && installed && liveMode !== "yodeck" ? "" : "disabled"}>Roll Back to Yodeck</button>
         </div>
 
-        <div class="yd-section-title">Remote Maintenance</div>
+        <div class="yd-section-title">Remote Maintenance &amp; Security</div>
         <div class="maint-grid">
           <button type="button" class="btn" id="sd-adv-reload" ${hasIp ? "" : "disabled"}>Reload Player</button>
           <button type="button" class="btn" id="sd-adv-cache" ${hasIp ? "" : "disabled"}>Clear Local Cache</button>
           <button type="button" class="btn" id="sd-adv-reboot" ${hasIp ? "" : "disabled"}>Reboot Player</button>
+          <button type="button" class="btn" id="sd-adv-trust-hk" ${hasIp ? "" : "disabled"}>Trust / Re-pin SSH Key</button>
           <button type="button" class="btn btn-danger" id="sd-adv-shutdown" ${hasIp ? "" : "disabled"}>Shutdown Player</button>
+        </div>
+        <div class="yd-form-row" style="margin-top:12px;">
+          <div class="yd-form-label">Wi-Fi Watchdog Auto-Reboot</div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <label class="toggle-switch"><input type="checkbox" id="sd-wd-rb" ${draft.watchdog_allow_reboot ? "checked" : ""} /><span class="toggle-track"></span><span class="muted">${draft.watchdog_allow_reboot ? "ON (reboots after ~30m offline)" : "OFF (driver reload only)"}</span></label>
+            <button type="button" class="btn btn-sm" id="sd-wd-apply" ${hasIp ? "" : "disabled"}>Apply to Pi</button>
+          </div>
         </div>
         <div class="form-field"><label>Output Console</label><pre class="fleet-console">${esc(state.screenConsoleText || "Ready.")}</pre></div>
         <div class="form-field"><label>Agent Config (<code>/etc/ondeck-agent/config.json</code>)</label><pre class="fleet-console" style="max-height:145px;">${esc(cfgJson)}</pre></div>
@@ -1030,6 +1113,16 @@
             <div>&rsaquo; Groups: <strong>${esc((sc.groups || []).join(", ") || "None")}</strong></div>
           </div>
           <a class="btn" href="/player/${encodeURIComponent(sc.id)}?preview=1" target="_blank" style="width:100%;">Open Fullscreen Preview &#8599;</a>
+          ${sc.active_takeover ? `
+            <div style="background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:8px 10px;font-size:12px;color:#92400e;">
+              <strong>Takeover Active:</strong> ${esc(sc.active_takeover.title || "Override")}
+              <div style="font-size:11px;margin-top:2px;">Ends ${esc(fmtYodeckDate(sc.active_takeover.expires_at))}</div>
+              <button type="button" class="btn btn-sm btn-danger" id="sd-end-takeover" style="margin-top:6px;width:100%;">End Takeover Early</button>
+            </div>` : ""}
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn" id="sd-takeover-btn" style="flex:1;">Takeover Screen</button>
+            <button type="button" class="btn" id="sd-sim-btn" title="Simulate what plays at a date/time">Simulate</button>
+          </div>
           <div class="detail-split-actions">
             <button type="button" class="btn btn-primary" id="sd-save-push-btn">&#9992; Save &amp; Push to this Screen</button>
             <div class="action-menu-wrap">
@@ -1101,7 +1194,8 @@
           top: draft.overscan_top, bottom: draft.overscan_bottom,
           left: draft.overscan_left, right: draft.overscan_right,
         },
-      } : { default_show_id: draft.default_show_id };
+        working_hours: draft.working_hours,
+      } : { default_show_id: draft.default_show_id, working_hours: draft.working_hours };
       try {
         await api(`/api/screens/${encodeURIComponent(sc.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
         if (andPush) await api(`/api/screens/${encodeURIComponent(sc.id)}/push`, { method: "POST" });
@@ -1143,6 +1237,12 @@
     const rpBtn = el.querySelector("#sd-reprov-btn"); if (rpBtn) rpBtn.addEventListener("click", () => openProvisionModal(sc.id));
     const smBtn = el.querySelector("#sd-switch-modal-btn"); if (smBtn) smBtn.addEventListener("click", () => openPlayerControlModal(sc.id));
     const tbBtn = el.querySelector("#sd-troubleshoot-btn"); if (tbBtn) tbBtn.addEventListener("click", () => { state.screenTab = "status"; O.syncUrlHash && O.syncUrlHash(true); renderScreenDetail(el); if (hasIp) fetchScreenDeviceInfo(sc); });
+    const tkBtn = el.querySelector("#sd-takeover-btn"); if (tkBtn) tkBtn.addEventListener("click", () => openTakeoverModal(sc));
+    const tkEndBtn = el.querySelector("#sd-end-takeover"); if (tkEndBtn && sc.active_takeover) tkEndBtn.addEventListener("click", async () => {
+      try { await api(`/api/takeovers/${encodeURIComponent(sc.active_takeover.id)}`, { method: "DELETE" }); toast("Takeover ended", "ok"); await loadAll(); }
+      catch (err) { toast(err.message, "err"); }
+    });
+    const simBtn = el.querySelector("#sd-sim-btn"); if (simBtn) simBtn.addEventListener("click", () => { navigate("schedules", { scheduleScreenId: sc.id }); });
     const psBtn = el.querySelector("#sd-prev-sim"); if (psBtn) psBtn.addEventListener("click", () => { state.screenPreviewMode = "sim"; renderScreenDetail(el); });
     const plBtn = el.querySelector("#sd-prev-live"); if (plBtn) plBtn.addEventListener("click", () => { state.screenPreviewMode = "live"; O.teardownMediaIn && O.teardownMediaIn(el); if (!state.screenScreenshotUrl && !state.screenScreenshotLoading) captureScreenScreenshot(sc); else renderScreenDetail(el); });
     const capBtn = el.querySelector("#sd-capture-btn"); if (capBtn) capBtn.addEventListener("click", () => captureScreenScreenshot(sc));
@@ -1181,6 +1281,30 @@
       if (isNamed) navigate("schedules", { scheduleNamedId: draft.default_show_id });
       else navigate("schedules", { scheduleScreenId: sc.id });
     });
+
+    // Working Hours tab
+    const whEn = el.querySelector("#sd-wh-en");
+    if (whEn) whEn.addEventListener("change", () => {
+      draft.working_hours = draft.working_hours || { enabled: false, windows: [] };
+      draft.working_hours.enabled = whEn.checked;
+      draft.working_hours.override_group = !whEn.checked;
+      markDirty(); renderScreenDetail(el);
+    });
+    const whDaily = el.querySelector("#sd-wh-preset-daily");
+    if (whDaily) whDaily.addEventListener("click", () => { draft.working_hours.windows = [{ days: [0,1,2,3,4,5,6], start: "07:00", end: "23:00" }]; markDirty(); renderScreenDetail(el); });
+    const whWk = el.querySelector("#sd-wh-preset-wkday");
+    if (whWk) whWk.addEventListener("click", () => { draft.working_hours.windows = [{ days: [0,1,2,3,4], start: "08:00", end: "18:00" }]; markDirty(); renderScreenDetail(el); });
+    const whAdd = el.querySelector("#sd-wh-add");
+    if (whAdd) whAdd.addEventListener("click", () => { draft.working_hours.windows = draft.working_hours.windows || []; draft.working_hours.windows.push({ days: [0,1,2,3,4,5,6], start: "07:00", end: "23:00" }); markDirty(); renderScreenDetail(el); });
+    el.querySelectorAll("[data-wh-rm]").forEach(b => b.addEventListener("click", () => { draft.working_hours.windows.splice(Number(b.dataset.whRm), 1); markDirty(); renderScreenDetail(el); }));
+    el.querySelectorAll("[data-wh-day]").forEach(b => b.addEventListener("click", () => {
+      const [wi, di] = b.dataset.whDay.split(":").map(Number);
+      const w = draft.working_hours.windows[wi]; if (!w) return;
+      const s = new Set(w.days || []); if (s.has(di)) s.delete(di); else s.add(di);
+      w.days = Array.from(s).sort(); markDirty(); renderScreenDetail(el);
+    }));
+    el.querySelectorAll(".sd-wh-st").forEach(inp => inp.addEventListener("change", () => { draft.working_hours.windows[Number(inp.dataset.i)].start = inp.value; markDirty(); }));
+    el.querySelectorAll(".sd-wh-en").forEach(inp => inp.addEventListener("change", () => { draft.working_hours.windows[Number(inp.dataset.i)].end = inp.value; markDirty(); }));
 
     // Network tab (DHCP-only!)
     const wEn = el.querySelector("#sd-wifi-en");
@@ -1281,8 +1405,94 @@
     const advRel = el.querySelector("#sd-adv-reload"); if (advRel) advRel.addEventListener("click", () => runScreenDeviceAction(sc, "Reload player", { command: "reload_player" }, { refreshInfo: true }));
     const advCch = el.querySelector("#sd-adv-cache"); if (advCch) advCch.addEventListener("click", () => runScreenDeviceAction(sc, "Clear cache", { command: "clear_cache" }, { confirmOpts: { title: "Clear Cache?", message: `Clear cached media on ${sc.name}?`, confirmLabel: "Clear Cache" }, refreshInfo: true }));
     const advReb = el.querySelector("#sd-adv-reboot"); if (advReb) advReb.addEventListener("click", () => runScreenDeviceAction(sc, "Reboot player", { command: "reboot" }, { confirmOpts: { title: `Reboot ${sc.name}?`, message: "The player will restart and reload automatically.", confirmLabel: "Reboot" } }));
+    const advHk = el.querySelector("#sd-adv-trust-hk"); if (advHk) advHk.addEventListener("click", async () => {
+      if (!(await confirmModal({ title: `Trust / Re-pin SSH host key for ${sc.name}?`, message: `Fetches the current SSH host key for ${sc.ip} and pins it into known_hosts. Only do this for a freshly imaged or replaced Pi.`, confirmLabel: "Pin Host Key" }))) return;
+      runPm("Trust host key", `/api/screens/${encodeURIComponent(sc.id)}/trust-host-key`, {});
+    });
+    const wdCb = el.querySelector("#sd-wd-rb"); if (wdCb) wdCb.addEventListener("change", () => { draft.watchdog_allow_reboot = wdCb.checked; });
+    const wdApply = el.querySelector("#sd-wd-apply"); if (wdApply) wdApply.addEventListener("click", () => runScreenDeviceAction(sc, "Update watchdog config", { command: "set_watchdog", watchdog_allow_reboot: draft.watchdog_allow_reboot, watchdog_reboot_after_fails: 15 }, { refreshInfo: false }));
     const advSht = el.querySelector("#sd-adv-shutdown"); if (advSht) advSht.addEventListener("click", () => runScreenDeviceAction(sc, "Shutdown player", { command: "shutdown" }, { confirmOpts: { title: `Shutdown ${sc.name}?`, message: "Shut down this player?", warning: "Someone must physically power-cycle it to bring it back online.", confirmLabel: "Shutdown", danger: true } }));
     const delBtn = el.querySelector("#sd-delete-btn"); if (delBtn) delBtn.addEventListener("click", () => deleteScreenWithConfirm(sc));
+  }
+
+  function openTakeoverModal(sc) {
+    let ctype = "message";
+    let cid = "";
+    const draw = () => {
+      openModal({
+        title: `Takeover Screen — ${sc.name}`,
+        bodyHtml: `
+          <div class="muted" style="margin-bottom:12px;">Temporarily override scheduled content without triggering an emergency alert. Automatically reverts when time expires.</div>
+          <div class="form-grid" style="grid-template-columns:1fr 1fr;margin-bottom:12px;">
+            <div class="form-field"><label>Duration</label>
+              <select class="select" id="tk-dur">
+                <option value="15">15 minutes</option>
+                <option value="30" selected>30 minutes</option>
+                <option value="60">1 hour</option>
+                <option value="120">2 hours</option>
+                <option value="240">4 hours</option>
+                <option value="480">8 hours</option>
+              </select>
+            </div>
+            <div class="form-field"><label>Override With</label>
+              <select class="select" id="tk-type">
+                <option value="message" ${ctype === "message" ? "selected" : ""}>Quick Announcement Message</option>
+                <option value="content" ${ctype === "content" ? "selected" : ""}>Layout / Playlist / Media</option>
+                <option value="url" ${ctype === "url" ? "selected" : ""}>Web Page URL</option>
+              </select>
+            </div>
+          </div>
+          ${ctype === "message" ? `
+            <div class="form-field"><label>Headline</label><input class="input" id="tk-title" placeholder="e.g. Private Event in Progress" /></div>
+            <div class="form-field"><label>Body Message</label><textarea class="textarea" id="tk-body" placeholder="Optional details displayed below the headline..."></textarea></div>
+            <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="form-field"><label>Background</label><input type="color" class="input" id="tk-bg" value="#0f172a" style="height:36px;padding:2px;" /></div>
+              <div class="form-field"><label>Text Color</label><input type="color" class="input" id="tk-fg" value="#ffffff" style="height:36px;padding:2px;" /></div>
+            </div>
+          ` : ctype === "url" ? `
+            <div class="form-field"><label>Web Page URL</label><input class="input" id="tk-url" placeholder="https://..." /></div>
+          ` : `
+            <div class="form-field"><label>Content</label><div id="tk-picker"></div></div>
+          `}
+        `,
+        footerHtml: `<button type="button" class="btn btn-gray" id="tk-cancel">Cancel</button><button type="button" class="btn btn-primary" id="tk-start">Start Takeover</button>`,
+        onMount: (body, ft) => {
+          body.querySelector("#tk-type").addEventListener("change", (e) => { ctype = e.target.value; draw(); });
+          if (ctype === "content") {
+            O.mountContentPicker(body.querySelector("#tk-picker"), {
+              value: cid, allowEmpty: false, includeSchedules: false,
+              placeholder: "Search layouts, playlists, media...",
+              onChange: (v) => { cid = v; },
+            });
+          }
+          ft.querySelector("#tk-cancel").addEventListener("click", closeModal);
+          ft.querySelector("#tk-start").addEventListener("click", async () => {
+            const payload = {
+              target_type: "screen",
+              target_id: sc.id,
+              duration_minutes: parseInt(body.querySelector("#tk-dur").value, 10) || 30,
+              content_type: ctype === "content" ? "show" : ctype,
+            };
+            if (ctype === "message") {
+              payload.message_title = body.querySelector("#tk-title").value.trim();
+              payload.message_body = body.querySelector("#tk-body").value.trim();
+              payload.message_bg = body.querySelector("#tk-bg").value;
+              payload.message_fg = body.querySelector("#tk-fg").value;
+            } else if (ctype === "url") {
+              payload.url = body.querySelector("#tk-url").value.trim();
+            } else {
+              if (!cid) return toast("Select a content item.", "err");
+              payload.content_id = cid;
+            }
+            try {
+              await api("/api/takeovers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+              closeModal(); toast(`Takeover started on ${sc.name}`, "ok"); await loadAll();
+            } catch (err) { toast(`Takeover failed: ${err.message}`, "err"); }
+          });
+        },
+      });
+    };
+    draw();
   }
 
   // Player Mode Control Quick Modal (accessible from Profile menu & Dashboard)

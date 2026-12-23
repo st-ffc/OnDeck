@@ -14,6 +14,11 @@
     const ondeckCnt = scopedScreens.filter(s => ["ondeck", "selfhosted"].includes(s.player_mode)).length;
     const yodeckCnt = scopedScreens.length - ondeckCnt;
     const activeAlerts = state.alerts.filter(a => a.active);
+    const activeTakeovers = Array.isArray(state.takeovers) ? state.takeovers : [];
+    const weakWifiCnt = scopedScreens.filter(s => (s.telemetry || {}).wifi_rssi_dbm != null && s.telemetry.wifi_rssi_dbm < -75).length;
+    const hotCnt = scopedScreens.filter(s => (s.telemetry || {}).cpu_temp_c != null && s.telemetry.cpu_temp_c >= 75).length;
+    const hdmiOffCnt = scopedScreens.filter(s => s.status === "online" && (s.telemetry || {}).hdmi_connected === false).length;
+    const healthWarnCnt = weakWifiCnt + hotCnt + hdmiOffCnt;
     const recent = state.activities.slice(0, 12);
 
     const alertTrayHtml = activeAlerts.length
@@ -69,6 +74,11 @@
 
     el.innerHTML = `
       ${activeGroupObj ? `<div class="filter-pills" style="margin-bottom:14px;"><span class="pill pill-orange">Filtered: ${esc(activeGroupObj.name)} (${scopedScreens.length} screens)</span><button class="filter-pill" id="dash-clear-ws">Clear filter &times;</button></div>` : ""}
+      ${(activeTakeovers.length || (isMIS() && healthWarnCnt)) ? `
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+          ${activeTakeovers.length ? `<span class="pill pill-amber" style="font-size:12px;padding:5px 10px;">${activeTakeovers.length} active Screen Takeover${activeTakeovers.length === 1 ? "" : "s"}</span>` : ""}
+          ${(isMIS() && healthWarnCnt) ? `<button type="button" class="pill pill-red" id="dash-go-health" style="border:0;cursor:pointer;font-size:12px;padding:5px 10px;">${healthWarnCnt} Fleet Health Warning${healthWarnCnt === 1 ? "" : "s"} &rarr;</button>` : ""}
+        </div>` : ""}
 
       <div class="dash-bento">
         <div class="dash-top-col1">
@@ -155,6 +165,8 @@
 
     const clrWs = el.querySelector("#dash-clear-ws");
     if (clrWs) clrWs.addEventListener("click", () => { state.globalGroup = ""; O.updateChrome(); renderDashboard(); });
+    const goHealth = el.querySelector("#dash-go-health");
+    if (goHealth) goHealth.addEventListener("click", () => navigate("settings", { settingsTab: "health" }));
     el.querySelector("#dash-go-media").addEventListener("click", () => navigate("media", { mediaType: "" }));
     el.querySelector("#dash-go-audit").addEventListener("click", () => navigate("activity"));
     el.querySelectorAll("[data-go-scr]").forEach(b => b.addEventListener("click", () => navigate("screens", { screenStatusFilter: b.dataset.goScr })));

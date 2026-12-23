@@ -31,12 +31,15 @@ class PlayerWSHub:
                 return False
             return True
 
-    async def connect(self, screen_id: str, ws: WebSocket) -> bool:
+    async def connect(self, screen_id: str, ws: WebSocket, subprotocol: Optional[str] = None) -> bool:
         sid = str(screen_id)
         if not await self.can_accept(sid):
             await ws.close(code=1008, reason="Connection limit reached")
             return False
-        await ws.accept()
+        if subprotocol:
+            await ws.accept(subprotocol=subprotocol)
+        else:
+            await ws.accept()
         async with self._lock:
             self._connections.setdefault(sid, set()).add(ws)
         await asyncio.to_thread(self._mark_screen_status, sid, "online")

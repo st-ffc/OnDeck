@@ -1918,7 +1918,7 @@ def test_enter_curtain_frame0_masking_and_static_cache_headers():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.3"
+    assert mod.AGENT_VERSION == "1.4.0"
     exit_js = mod._build_exit_js({"type": "slide_left", "duration_ms": 1000})
     fade_js = mod._build_enter_reveal_js({"type": "fade", "duration_ms": 1000}, 9999999999999)
     slide_js = mod._build_enter_reveal_js({"type": "slide_left", "duration_ms": 1000}, 9999999999999)
@@ -1951,7 +1951,7 @@ def test_wayland_cage_kiosk_and_grim_screenshot(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    assert mod.AGENT_VERSION == "1.3.3"
+    assert mod.AGENT_VERSION == "1.4.0"
     cfg = mod.load_config(None)
     assert cfg["display_backend"] == "auto"
     assert "example.com" not in cfg["server_url"] and "localhost" in cfg["server_url"]
@@ -2423,7 +2423,7 @@ def test_player_canvas_does_not_flex_shrink_on_4k_layouts():
 
     canvas_block = player_html.split("#canvas {", 1)[1].split("}", 1)[0]
     assert "flex: none;" in canvas_block or "flex-shrink: 0" in canvas_block
-    assert "/static/player.js?v=12" in player_html
+    assert "/static/player.js?v=13" in player_html
 
     scale_block = player_js.split("function applyCanvasScaling(show) {", 1)[1].split("function playPlaylistRegion", 1)[0]
     assert 'canvas.style.flex = "none";' in scale_block
@@ -3077,7 +3077,7 @@ def test_security_hardening_five_fixes(seeded_env, monkeypatch, tmp_path):
 
     # Release meta exposes signature fields once signed
     meta = client.get("/api/player/agent/meta").json()
-    assert meta["version"] == "1.3.3"
+    assert meta["version"] == "1.4.0"
     assert meta["sig_alg"] == "ecdsa-sha256"
     assert meta["agent_sig_b64"]
     assert meta["switch_sig_b64"]
@@ -3331,6 +3331,450 @@ def test_schedule_skip_dates_single_occurrence(seeded_env):
     finally:
         client.delete(f"/api/named-schedules/{ns_id}", cookies=mis)
         client.patch(f"/api/screens/{sc_id}", json={"default_show_id": orig_default}, cookies=mis)
+
+
+def test_ws_log_redaction_and_subprotocol_auth(seeded_env, monkeypatch):
+    import hashlib
+    import logging
+    from starlette.websockets import WebSocketDisconnect
+    from server import config, db, main
+
+    filt = main._RedactTokenFilter()
+    rec = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname="",
+        lineno=0,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("10.1.10.5:1234", "GET", "/ws/player/s1?token=supersecret123&foo=bar", "1.1", 101),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is True
+    assert "supersecret123" not in rec.getMessage()
+    assert "token=[REDACTED]" in rec.getMessage()
+    assert "foo=bar" in rec.getMessage()
+
+    client = seeded_env["client"]
+    sc_id = client.get("/api/screens", cookies=seeded_env["mis_cookies"]).json()[0]["id"]
+    raw_tok = "tok_subproto_test_0123456789abcdef"
+    tok_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+    conn = db.get_conn()
+    try:
+        conn.execute("UPDATE screens SET device_token_hash = ? WHERE id = ?", (tok_hash, sc_id))
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(config, "REQUIRE_PLAYER_TOKEN", True)
+
+    with client.websocket_connect(f"/ws/player/{sc_id}", subprotocols=["ondeck.v1", f"ondeck-token.{raw_tok}"]) as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "connected"
+        assert msg["screen_id"] == sc_id
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/player/{sc_id}", subprotocols=["ondeck.v1", "ondeck-token.wrong"]):
+            pass
+
+
+def test_idempotent_signing_script_includes_watchdog(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    key = tmp_path / "test-key.pem"
+    pub = tmp_path / "test-pub.pem"
+    out = tmp_path / "release_sigs.json"
+    subprocess.run(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key)],
+        check=True,
+    )
+    subprocess.run(
+        ["openssl", "ec", "-in", str(key), "-pubout", "-out", str(pub)],
+        check=True,
+        capture_output=True,
+    )
+    script = Path(__file__).resolve().parent.parent / "scripts" / "sign_player_release.py"
+    r1 = subprocess.run([sys.executable, str(script), "--key", str(key), "--pub", str(pub), "--out", str(out)], capture_output=True, text=True, check=True)
+    assert "Signed 3 changed file(s)" in r1.stdout
+    data = json.loads(out.read_text("utf-8"))
+    assert set(data["files"].keys()) == {"agent.py", "ondeck-switch", "ondeck-wifi-watchdog"}
+    first_bytes = out.read_bytes()
+
+    # Second run must be a no-op (identical file bytes, no resigning)
+    r2 = subprocess.run([sys.executable, str(script), "--key", str(key), "--pub", str(pub), "--out", str(out)], capture_output=True, text=True, check=True)
+    assert "already up to date" in r2.stdout
+    assert out.read_bytes() == first_bytes
+
+    r3 = subprocess.run([sys.executable, str(script), "--pub", str(pub), "--out", str(out), "--verify-only"], capture_output=True, text=True, check=True)
+    assert "[OK] Verified" in r3.stdout
+    assert shutil.which("bash") is not None
+
+
+def test_backups_archive_and_api_crud(seeded_env, monkeypatch):
+    import io
+    import json
+    import sqlite3
+    import tarfile
+    from server import config
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    monkeypatch.setattr(config, "API_TOKEN", "bkp_test_token_xyz")
+
+    # API token auth works for off-PVC CronJob download
+    r_tok = client.get("/api/admin/backup", headers={"Authorization": "Token bkp_test_token_xyz"})
+    assert r_tok.status_code == 200
+    assert r_tok.headers["content-type"].startswith("application/gzip")
+    with tarfile.open(fileobj=io.BytesIO(r_tok.content), mode="r:gz") as tf:
+        names = set(tf.getnames())
+        assert "ondeck.db" in names
+        assert "manifest.json" in names
+        manifest = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+        assert manifest["screen_count"] >= 1
+        db_bytes = tf.extractfile("ondeck.db").read()
+        tmp_db = Path(config.DATA_DIR) / "_verify_bkp.db"
+        tmp_db.write_bytes(db_bytes)
+        c = sqlite3.connect(str(tmp_db))
+        try:
+            assert c.execute("SELECT COUNT(*) FROM screens").fetchone()[0] >= 1
+        finally:
+            c.close()
+            tmp_db.unlink(missing_ok=True)
+
+    # Unauthenticated backup request rejected; MIS cookie accepted
+    assert client.get("/api/admin/backup").status_code == 401
+    assert client.get("/api/admin/backup", cookies=mis).status_code == 200
+    assert client.get("/api/admin/backup", cookies=seeded_env["mktg_cookies"]).status_code == 403
+
+    # Snapshot run / list / settings / download / delete
+    r_run = client.post("/api/admin/backups/run", cookies=mis)
+    assert r_run.status_code == 200
+    fn = r_run.json()["filename"]
+    lst = client.get("/api/admin/backups", cookies=mis)
+    assert lst.status_code == 200
+    assert any(s["filename"] == fn for s in lst.json()["snapshots"])
+    assert client.put("/api/admin/backups/settings", json={"auto_daily": False, "retain_count": 7}, cookies=mis).json()["settings"]["retain_count"] == 7
+    assert client.get(f"/api/admin/backups/{fn}", cookies=mis).status_code == 200
+    assert client.delete(f"/api/admin/backups/{fn}", cookies=mis).status_code == 200
+    assert client.get("/api/admin/backups/../../etc/passwd", cookies=mis).status_code in (400, 404)
+
+
+def test_telemetry_working_hours_and_takeovers(seeded_env):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    tz = ZoneInfo("America/Los_Angeles")
+    screens = client.get("/api/screens", cookies=mis).json()
+    sc = screens[0]
+    sc_id = sc["id"]
+    orig_default = sc.get("default_show_id")
+
+    # Heartbeat telemetry stored & surfaced in /api/screens
+    hb = client.post(
+        f"/api/player/{sc_id}/heartbeat",
+        json={
+            "ip": sc.get("ip") or "192.0.2.99",
+            "player_mode": "ondeck",
+            "agent_version": "1.4.0 (abcdef01)",
+            "telemetry": {
+                "cpu_temp_c": 61.4,
+                "disk_free_mb": 12000,
+                "disk_total_mb": 24000,
+                "disk_used_pct": 50.0,
+                "mem_used_pct": 38.2,
+                "net_type": "wifi",
+                "wifi_ssid": "MEDIA",
+                "wifi_rssi_dbm": -68,
+                "wifi_freq_mhz": 5280,
+                "wifi_band": "5GHz",
+                "hdmi_connected": True,
+                "display_power": "on",
+                "watchdog_allow_reboot": True,
+            },
+        },
+    )
+    assert hb.status_code == 200
+    hb_json = hb.json()
+    assert "watchdog_sha256" in hb_json and "watchdog_sig_b64" in hb_json
+
+    sc_after = next(s for s in client.get("/api/screens", cookies=mis).json() if s["id"] == sc_id)
+    assert sc_after["telemetry"]["wifi_rssi_dbm"] == -68
+    assert sc_after["telemetry"]["cpu_temp_c"] == 61.4
+    assert sc_after["watchdog_allow_reboot"] is True
+
+    # Working hours resolution (group inheritance + overnight + alert forces ON)
+    conn = db.get_conn()
+    try:
+        wh_overnight = {"enabled": True, "windows": [{"days": [4], "start": "20:00", "end": "02:00"}]}
+        grp_res = scheduler._eval_working_hours_dict(wh_overnight, datetime(2026, 12, 25, 21, 0, tzinfo=tz))
+        assert grp_res is True
+        assert scheduler._eval_working_hours_dict(wh_overnight, datetime(2026, 12, 26, 1, 0, tzinfo=tz)) is True
+        assert scheduler._eval_working_hours_dict(wh_overnight, datetime(2026, 12, 26, 12, 0, tzinfo=tz)) is False
+
+        # Set screen working hours OFF at noon and verify manifest honors it
+        conn.execute(
+            "UPDATE screens SET working_hours_json = ? WHERE id = ?",
+            ('{"enabled": true, "windows": [{"days": [0,1,2,3,4,5,6], "start": "08:00", "end": "10:00"}]}', sc_id),
+        )
+        conn.commit()
+        m_off = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2026, 12, 23, 12, 0, tzinfo=tz))
+        assert m_off["display_should_be_on"] is False
+
+        # Active alert must force display_should_be_on = True
+        alerts = client.get("/api/alerts", cookies=mis).json()
+        if alerts:
+            aid = alerts[0]["id"]
+            conn.execute(
+                "UPDATE emergency_alerts SET active = 1, target_type = 'screens', target_screen_ids_json = ?, start_time = ?, end_time = ? WHERE id = ?",
+                (f'["{sc_id}"]', (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(), (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(), aid),
+            )
+            conn.commit()
+            m_al = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2026, 12, 23, 12, 0, tzinfo=tz))
+            assert m_al["mode"] == "alert"
+            assert m_al["display_should_be_on"] is True
+            conn.execute("UPDATE emergency_alerts SET active = 0, start_time = NULL, end_time = NULL WHERE id = ?", (aid,))
+            conn.commit()
+    finally:
+        conn.close()
+
+    # Temporary message takeover preempts schedule and reverts when deleted
+    tk_r = client.post(
+        "/api/takeovers",
+        json={
+            "target_type": "screen",
+            "target_id": sc_id,
+            "content_type": "message",
+            "message_title": "VIP Party",
+            "message_body": "Lounge closed until 9 PM",
+            "duration_minutes": 45,
+        },
+        cookies=mis,
+    )
+    assert tk_r.status_code == 200
+    tk_id = tk_r.json()["id"]
+    m_tk = client.get(f"/api/player/{sc_id}/manifest").json()
+    assert m_tk["mode"] == "takeover"
+    assert m_tk["takeover"]["id"] == tk_id
+    assert "VIP Party" in m_tk["regions"][0]["html"]
+    assert client.delete(f"/api/takeovers/{tk_id}", cookies=mis).status_code == 200
+    m_post = client.get(f"/api/player/{sc_id}/manifest").json()
+    assert m_post["mode"] != "takeover"
+    # Clean up working_hours
+    client.patch(f"/api/screens/{sc_id}", json={"default_show_id": orig_default, "working_hours": {"enabled": False, "windows": []}}, cookies=mis)
+
+
+def test_playlist_item_dates_override_and_simulator(seeded_env):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    tz = ZoneInfo("America/Los_Angeles")
+    media_list = [m for m in client.get("/api/media", cookies=mis).json() if not m.get("valid_after") and not m.get("valid_before") and not m.get("valid_slots")]
+    assert len(media_list) >= 2
+    m1, m2 = media_list[0]["id"], media_list[1]["id"]
+    shows = client.get("/api/shows", cookies=mis).json()
+    sh_override = shows[0]["id"]
+    sh_parent = shows[1]["id"]
+
+    # Playlist item valid_from / valid_until filtering
+    pl_r = client.post(
+        "/api/playlists",
+        json={
+            "name": "Promo Expiry Test",
+            "items": [
+                {"media_id": m1, "duration": 10, "valid_from": "2026-12-01", "valid_until": "2026-12-31"},
+                {"media_id": m2, "duration": 10, "valid_from": "2027-01-01", "valid_until": "2027-01-31"},
+            ],
+        },
+        cookies=mis,
+    )
+    assert pl_r.status_code == 200
+    pl_id = pl_r.json()["id"]
+    sc_id = client.get("/api/screens", cookies=mis).json()[0]["id"]
+    orig_def = client.get("/api/screens", cookies=mis).json()[0].get("default_show_id")
+    client.patch(f"/api/screens/{sc_id}", json={"default_show_id": pl_id}, cookies=mis)
+
+    conn = db.get_conn()
+    try:
+        dec = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2026, 12, 15, 12, 0, tzinfo=tz))
+        dec_ids = [it["media_id"] for it in dec["regions"][0]["items"]]
+        assert m1 in dec_ids and m2 not in dec_ids
+        jan = scheduler.resolve_screen_state(conn, sc_id, now=datetime(2027, 1, 15, 12, 0, tzinfo=tz))
+        jan_ids = [it["media_id"] for it in jan["regions"][0]["items"]]
+        assert m2 in jan_ids and m1 not in jan_ids
+    finally:
+        conn.close()
+
+    # Single-occurrence override-date + simulator
+    ns = client.post("/api/named-schedules", json={"name": "Sim Test Sched", "filler_show_id": sh_parent}, cookies=mis).json()
+    ns_id = ns["id"]
+    rr = client.post(
+        "/api/schedules",
+        json={
+            "schedule_id": ns_id,
+            "name": "Regular Friday",
+            "rule_type": "weekly",
+            "days_of_week": [4],
+            "start_time": "11:00",
+            "end_time": "15:00",
+            "show_id": sh_parent,
+            "priority": 20,
+            "enabled": True,
+        },
+        cookies=mis,
+    ).json()
+    ov = client.post(
+        f"/api/schedules/{rr['id']}/override-date",
+        json={
+            "date": "2026-12-25",
+            "name": "Christmas Brunch",
+            "start_at": "2026-12-25T11:00:00",
+            "end_at": "2026-12-25T15:00:00",
+            "show_id": sh_override,
+            "priority": 30,
+        },
+        cookies=mis,
+    )
+    assert ov.status_code == 200
+    assert "2026-12-25" in ov.json()["parent"]["skip_dates"]
+
+    sim = client.get(f"/api/schedules/simulate?target_type=schedule&target_id={ns_id}&at=2026-12-25T12:30:00", cookies=mis)
+    assert sim.status_code == 200
+    sj = sim.json()
+    assert sj["winning_content"]["id"] == sh_override
+    parent_eval = next(e for e in sj["evaluated_rules"] if e["id"] == rr["id"])
+    assert "Skipped via exception date 2026-12-25" in parent_eval["reason"]
+
+    client.delete(f"/api/named-schedules/{ns_id}", cookies=mis)
+    client.patch(f"/api/screens/{sc_id}", json={"default_show_id": orig_def}, cookies=mis)
+    client.delete(f"/api/playlists/{pl_id}", cookies=mis)
+
+
+def test_media_folders_usage_unused_and_optimizer(seeded_env, tmp_path):
+    import subprocess
+    from server import thumbs
+
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    media_list = client.get("/api/media", cookies=mis).json()
+    mid = media_list[0]["id"]
+
+    # Folder CRUD + bulk move
+    assert client.post("/api/media-folders", json={"name": "Holidays"}, cookies=mis).status_code == 200
+    assert any(f["name"] == "Holidays" for f in client.get("/api/media-folders", cookies=mis).json())
+    mv = client.post("/api/media/bulk-move", json={"media_ids": [mid], "folder": "Holidays"}, cookies=mis)
+    assert mv.status_code == 200 and mv.json()["moved"] == 1
+    assert client.delete("/api/media-folders/Holidays", cookies=mis).status_code == 200
+    m_after = next(m for m in client.get("/api/media", cookies=mis).json() if m["id"] == mid)
+    assert m_after["folder"] == ""
+
+    # Usage & unused endpoints
+    u = client.get(f"/api/media/{mid}/usage", cookies=mis)
+    assert u.status_code == 200 and "total_refs" in u.json()
+    un = client.get("/api/media/unused", cookies=mis)
+    assert un.status_code == 200 and "total_unused_bytes" in un.json()
+
+    # Auto-optimizer downsizes a 2400x1600 synthetic JPEG via ffmpeg
+    if Path(thumbs.FFMPEG_BIN).exists():
+        img = tmp_path / "big.jpg"
+        subprocess.run(
+            [thumbs.FFMPEG_BIN, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=2400x1600:rate=1", "-frames:v", "1", "-q:v", "1", str(img)],
+            check=True,
+        )
+        orig_sz = img.stat().st_size
+        res = thumbs.optimize_uploaded_media(img, "image", max_dimension=1920)
+        assert res["optimized"] is True
+        assert res["new_bytes"] < orig_sz
+        meta = thumbs.probe_media_metadata(img)
+        assert max(meta["width"], meta["height"]) <= 1920
+
+
+def test_widgets_weather_monitor_and_agent_helpers(seeded_env, monkeypatch):
+    import importlib.util
+    import io
+    import json
+    import urllib.request
+    from datetime import datetime, timedelta, timezone
+    from server import alerts_monitor, sanitize, weather
+
+    # Widget sanitizer
+    for wt, wcfg in [
+        ("clock", {"format": "24h", "show_seconds": True, "color": "#fff"}),
+        ("countdown", {"title": "NYE", "target_iso": "2027-01-01T00:00", "accent_color": "javascript:bad"}),
+        ("qrcode", {"value": "https://featherfallscasino.com", "label": "Scan"}),
+        ("ticker", {"text": "Hello casino!", "speed_px_sec": 999}),
+        ("weather", {"location": "Oroville, CA", "lat": 39.486, "lon": -121.522, "units": "fahrenheit"}),
+    ]:
+        clean = sanitize.sanitize_region({"kind": "widget", "widget_type": wt, "width": 400, "height": 180, "widget_config": wcfg})
+        assert clean["kind"] == "widget" and clean["widget_type"] == wt
+    bad_cd = sanitize.sanitize_widget_region({"kind": "widget", "widget_type": "countdown", "widget_config": {"accent_color": "javascript:bad"}})
+    assert bad_cd["widget_config"]["accent_color"] == "#f97316"
+    fast_tk = sanitize.sanitize_widget_region({"kind": "widget", "widget_type": "ticker", "widget_config": {"speed_px_sec": 999}})
+    assert fast_tk["widget_config"]["speed_px_sec"] == 400
+
+    # Weather proxy mocking Open-Meteo
+    fake_api = json.dumps({
+        "current": {"temperature_2m": 72.4, "apparent_temperature": 71.0, "relative_humidity_2m": 40, "wind_speed_10m": 5.2, "weather_code": 0, "is_day": 1},
+        "daily": {"time": ["2026-12-23", "2026-12-24"], "weather_code": [0, 61], "temperature_2m_max": [75, 62], "temperature_2m_min": [50, 45]},
+    }).encode("utf-8")
+    calls = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _fake_urlopen(req, timeout=8):
+        calls.append(req.full_url)
+        return _FakeResp(fake_api)
+
+    weather._mem_cache.clear()
+    for _fp in weather._cache_dir().glob("*.json"):
+        _fp.unlink(missing_ok=True)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    w1 = weather.get_weather(39.486, -121.522, "fahrenheit")
+    w2 = weather.get_weather(39.486, -121.522, "fahrenheit")
+    assert w1["current"]["temp"] == 72 and w1["current"]["label"] == "Clear"
+    assert w2["current"]["temp"] == 72
+    assert len(calls) == 1  # served from cache on second call
+
+    # Fleet health monitor evaluation & API settings redaction
+    client = seeded_env["client"]
+    mis = seeded_env["mis_cookies"]
+    sc_id = client.get("/api/screens", cookies=mis).json()[0]["id"]
+    conn = db.get_conn()
+    try:
+        conn.execute(
+            "UPDATE screens SET player_mode = 'ondeck', last_seen = ?, agent_version = '1.3.0', telemetry_json = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), json.dumps({"cpu_temp_c": 85.0, "hdmi_connected": False}), sc_id),
+        )
+        conn.commit()
+        settings = dict(alerts_monitor.DEFAULT_MONITOR_SETTINGS, enabled=True, alert_on_hdmi_disconnect=True, alert_on_high_temp_c=80, alert_on_agent_drift=True)
+        issues = alerts_monitor.evaluate_fleet_health(conn, "1.4.0", settings_override=settings)
+        kinds = {i["kind"] for i in issues if i["screen_id"] == sc_id}
+        assert {"hdmi_disconnected", "high_temp", "agent_drift"}.issubset(kinds)
+    finally:
+        conn.close()
+
+    r_put = client.put("/api/admin/monitor-settings", json={"enabled": False, "smtp_password": "secret_pw_change_me"}, cookies=mis)
+    assert r_put.status_code == 200
+    assert r_put.json()["settings"]["smtp_password"] == ""
+    assert r_put.json()["settings"]["has_smtp_password"] is True
+
+    # Agent helpers
+    agent_path = Path(__file__).resolve().parent.parent / "player" / "agent.py"
+    spec = importlib.util.spec_from_file_location("ondeck_agent_v140", agent_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.AGENT_VERSION == "1.4.0"
+    telem = mod.collect_telemetry()
+    assert isinstance(telem, dict)
+    assert "watchdog_allow_reboot" in telem
+    assert mod._eval_working_hours_local({"enabled": False}) is None
+    assert mod._eval_working_hours_local({"enabled": True, "windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "00:00", "end": "00:00"}]}) is True
+
 
 
 

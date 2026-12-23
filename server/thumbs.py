@@ -69,6 +69,123 @@ def probe_media_metadata(file_path: Path) -> Dict[str, Any]:
     return meta
 
 
+def optimize_uploaded_media(file_path: Path, media_type: str, max_dimension: int = 1920) -> Dict[str, Any]:
+    """Auto-resize/compress oversized image or video uploads using ffmpeg.
+
+    Only replaces `file_path` if transcoding succeeds AND produces a strictly smaller file.
+    Skips animated GIFs and videos longer than 5 minutes.
+    """
+    orig_bytes = file_path.stat().st_size if file_path.is_file() else 0
+    result: Dict[str, Any] = {
+        "optimized": False,
+        "original_bytes": orig_bytes,
+        "new_bytes": orig_bytes,
+        "new_path": file_path,
+    }
+    if not file_path.is_file() or not Path(FFMPEG_BIN).exists():
+        return result
+
+    ext = file_path.suffix.lower()
+    max_dim = max(640, min(3840, int(max_dimension or 1920)))
+
+    if media_type == "image":
+        if ext == ".gif":
+            return result
+        meta = probe_media_metadata(file_path)
+        w = meta.get("width") or 0
+        h = meta.get("height") or 0
+        oversized = (max(w, h) > max_dim) or (orig_bytes > 4 * 1024 * 1024)
+        if not oversized:
+            return result
+        tmp = file_path.with_name(f".{file_path.stem}.opt.{uuid.uuid4().hex[:6]}{ext}")
+        scale_filter = f"scale='if(gte(iw,ih),min({max_dim},iw),-2)':'if(gte(iw,ih),-2,min({max_dim},ih))'"
+        enc_args = []
+        if ext in (".jpg", ".jpeg"):
+            enc_args = ["-q:v", "3"]
+        elif ext == ".png":
+            enc_args = ["-compression_level", "9"]
+        elif ext == ".webp":
+            enc_args = ["-quality", "82"]
+        try:
+            r = subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-loglevel", "error",
+                    "-protocol_whitelist", "file",
+                    "-i", str(file_path),
+                    "-vf", scale_filter,
+                    *enc_args,
+                    str(tmp),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if r.returncode == 0 and tmp.is_file():
+                new_bytes = tmp.stat().st_size
+                if 0 < new_bytes < orig_bytes:
+                    tmp.replace(file_path)
+                    result["optimized"] = True
+                    result["new_bytes"] = new_bytes
+        except Exception:
+            pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+        return result
+
+    if media_type == "video":
+        meta = probe_media_metadata(file_path)
+        w = meta.get("width") or 0
+        h = meta.get("height") or 0
+        dur = meta.get("duration") or 0
+        if dur <= 0 or dur > 300:
+            return result
+        est_bitrate = (orig_bytes * 8.0) / dur
+        if max(w, h) <= max_dim and est_bitrate <= 10_000_000:
+            return result
+        target_path = file_path.with_suffix(".mp4") if ext != ".mp4" else file_path
+        tmp = target_path.with_name(f".{target_path.stem}.opt.{uuid.uuid4().hex[:6]}.mp4")
+        scale_filter = f"scale='if(gte(iw,ih),min({max_dim},iw),-2)':'if(gte(iw,ih),-2,min({max_dim},ih))'"
+        try:
+            r = subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-loglevel", "error",
+                    "-protocol_whitelist", "file",
+                    "-i", str(file_path),
+                    "-vf", scale_filter,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    str(tmp),
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            if r.returncode == 0 and tmp.is_file():
+                new_bytes = tmp.stat().st_size
+                if 0 < new_bytes < orig_bytes:
+                    tmp.replace(target_path)
+                    if target_path != file_path and file_path.exists():
+                        try:
+                            file_path.unlink()
+                        except Exception:
+                            pass
+                    result["optimized"] = True
+                    result["new_bytes"] = new_bytes
+                    result["new_path"] = target_path
+        except Exception:
+            pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+        return result
+
+    return result
+
+
 def generate_thumbnail(media_id: str, media_type: str, local_path: Optional[str]) -> Optional[Path]:
     """Generate a 320px-wide JPEG thumbnail for a video or image asset (local file protocol only)."""
     if media_type not in ("video", "image") or not local_path:

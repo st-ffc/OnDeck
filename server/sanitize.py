@@ -203,12 +203,136 @@ def sanitize_html(raw: Optional[str]) -> str:
     return parser.get_html()
 
 
+_VALID_WIDGET_TYPES: Set[str] = {"clock", "countdown", "qrcode", "ticker", "weather"}
+_SAFE_COLOR_RE = re.compile(
+    r"^(?:transparent|#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$",
+    re.IGNORECASE,
+)
+
+
+def _safe_color(val: object, default: str) -> str:
+    s = _CONTROL_CHAR_RE.sub("", str(val or "")).strip()
+    if s and _SAFE_COLOR_RE.match(s):
+        return s
+    return default
+
+
+def _clamp_num(val: object, default: float, lo: float, hi: float) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    return max(lo, min(hi, f))
+
+
+def _clamp_int(val: object, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_text(val: object, max_len: int = 500, default: str = "") -> str:
+    if val is None:
+        return default
+    s = _CONTROL_CHAR_RE.sub(" ", str(val)).strip()
+    return s[:max_len]
+
+
+def sanitize_widget_region(reg: dict) -> dict:
+    """Validate and sanitize a dynamic layout widget region dict."""
+    if not isinstance(reg, dict):
+        raise ValueError("Widget region must be an object")
+    wtype = str(reg.get("widget_type") or "").strip().lower()
+    if wtype not in _VALID_WIDGET_TYPES:
+        raise ValueError(f"Unsupported widget_type: {wtype!r}")
+
+    out: dict = {
+        "kind": "widget",
+        "widget_type": wtype,
+        "left": _clamp_int(reg.get("left", 0), 0, -4000, 10000),
+        "top": _clamp_int(reg.get("top", 0), 0, -4000, 10000),
+        "width": _clamp_int(reg.get("width", 400), 400, 40, 10000),
+        "height": _clamp_int(reg.get("height", 160), 160, 24, 10000),
+        "zindex": _clamp_int(reg.get("zindex", 1), 1, 0, 1000),
+        "transparent": bool(reg.get("transparent", False)),
+        "opacity": round(_clamp_num(reg.get("opacity", 1), 1.0, 0.0, 1.0), 3),
+        "locked": bool(reg.get("locked", False)),
+    }
+
+    raw_cfg = reg.get("widget_config") if isinstance(reg.get("widget_config"), dict) else {}
+    cfg: dict = {}
+    if wtype == "clock":
+        cfg = {
+            "format": "24h" if str(raw_cfg.get("format") or "12h") == "24h" else "12h",
+            "show_seconds": bool(raw_cfg.get("show_seconds", False)),
+            "show_date": bool(raw_cfg.get("show_date", True)),
+            "timezone": _clean_text(raw_cfg.get("timezone"), 64, "America/Los_Angeles"),
+            "font_size": _clamp_int(raw_cfg.get("font_size", 64), 64, 12, 320),
+            "color": _safe_color(raw_cfg.get("color"), "#ffffff"),
+            "bg_color": _safe_color(raw_cfg.get("bg_color"), "rgba(0,0,0,0.55)"),
+            "border_radius": _clamp_int(raw_cfg.get("border_radius", 12), 12, 0, 120),
+            "label": _clean_text(raw_cfg.get("label"), 80, ""),
+        }
+    elif wtype == "countdown":
+        cfg = {
+            "title": _clean_text(raw_cfg.get("title"), 100, "Countdown"),
+            "target_iso": _clean_text(raw_cfg.get("target_iso"), 40, ""),
+            "expired_text": _clean_text(raw_cfg.get("expired_text"), 120, "Event Started!"),
+            "show_seconds": bool(raw_cfg.get("show_seconds", True)),
+            "color": _safe_color(raw_cfg.get("color"), "#ffffff"),
+            "accent_color": _safe_color(raw_cfg.get("accent_color"), "#f97316"),
+            "bg_color": _safe_color(raw_cfg.get("bg_color"), "rgba(15,23,42,0.88)"),
+            "border_radius": _clamp_int(raw_cfg.get("border_radius", 16), 16, 0, 120),
+            "font_size": _clamp_int(raw_cfg.get("font_size", 56), 56, 12, 240),
+        }
+    elif wtype == "qrcode":
+        raw_val = _clean_text(raw_cfg.get("value"), 400, "https://featherfallscasino.com")
+        cfg = {
+            "value": raw_val or "https://featherfallscasino.com",
+            "label": _clean_text(raw_cfg.get("label"), 100, ""),
+            "fg_color": _safe_color(raw_cfg.get("fg_color"), "#0f172a"),
+            "bg_color": _safe_color(raw_cfg.get("bg_color"), "#ffffff"),
+            "border_radius": _clamp_int(raw_cfg.get("border_radius", 14), 14, 0, 120),
+        }
+    elif wtype == "ticker":
+        cfg = {
+            "text": _clean_text(raw_cfg.get("text"), 1000, "Welcome to Feather Falls Casino!"),
+            "speed_px_sec": _clamp_int(raw_cfg.get("speed_px_sec", 90), 90, 10, 400),
+            "font_size": _clamp_int(raw_cfg.get("font_size", 36), 36, 12, 160),
+            "color": _safe_color(raw_cfg.get("color"), "#ffffff"),
+            "bg_color": _safe_color(raw_cfg.get("bg_color"), "rgba(15,23,42,0.9)"),
+            "separator": _clean_text(raw_cfg.get("separator"), 16, "  •  "),
+            "font_weight": "700" if str(raw_cfg.get("font_weight") or "600") == "700" else "600",
+        }
+    elif wtype == "weather":
+        units = "celsius" if str(raw_cfg.get("units") or "fahrenheit").lower() == "celsius" else "fahrenheit"
+        cfg = {
+            "location": _clean_text(raw_cfg.get("location"), 80, "Oroville, CA"),
+            "lat": round(_clamp_num(raw_cfg.get("lat", 39.4860), 39.4860, -90.0, 90.0), 4),
+            "lon": round(_clamp_num(raw_cfg.get("lon", -121.5220), -121.5220, -180.0, 180.0), 4),
+            "units": units,
+            "show_forecast": bool(raw_cfg.get("show_forecast", True)),
+            "color": _safe_color(raw_cfg.get("color"), "#ffffff"),
+            "accent_color": _safe_color(raw_cfg.get("accent_color"), "#38bdf8"),
+            "bg_color": _safe_color(raw_cfg.get("bg_color"), "rgba(15,23,42,0.88)"),
+            "border_radius": _clamp_int(raw_cfg.get("border_radius", 16), 16, 0, 120),
+        }
+
+    out["widget_config"] = cfg
+    return out
+
+
 def sanitize_region(reg: dict) -> dict:
-    """Sanitize html, css, and url fields on a layout region dict."""
+    """Sanitize html, css, url, or widget fields on a layout region dict."""
     if not isinstance(reg, dict):
         raise ValueError("Region must be an object")
+    kind = str(reg.get("kind") or "").strip().lower()
+    if kind == "widget":
+        return sanitize_widget_region(reg)
     out = dict(reg)
-    kind = str(out.get("kind") or "").strip().lower()
     if kind == "url":
         out["url"] = validate_http_url(out.get("url"), allow_empty=False)
     elif "url" in out and out["url"]:

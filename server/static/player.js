@@ -4,6 +4,7 @@
   const screenId = params.get("screen_id") || pathParts[pathParts.length - 1] || "default";
   const isLocalKiosk = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
   const localToken = isLocalKiosk ? (params.get("local_token") || "") : "";
+  const wsToken = isLocalKiosk ? (params.get("ws_token") || "") : "";
   const rawManifestUrl = params.get("manifest_url") || "";
   const manifestUrl = (isLocalKiosk && rawManifestUrl === "/local/manifest")
     ? "/local/manifest"
@@ -153,6 +154,7 @@
 
   let activeTimers = new Set();
   let activeIntervals = new Set();
+  let widgetCleanups = [];
   let manifestGen = 0;
   let hwCaps = { hw_video: null };
   let lastManifestKey = null;
@@ -204,6 +206,8 @@
     activeTimers.clear();
     activeIntervals.forEach(i => clearInterval(i));
     activeIntervals.clear();
+    widgetCleanups.forEach(fn => { try { fn(); } catch {} });
+    widgetCleanups = [];
   }
 
   function releaseVideos(root) {
@@ -315,9 +319,11 @@
     return JSON.stringify({
       mode: m.mode,
       alert: m.alert ? { id: m.alert.id, url: m.alert.url, ent: m.alert.enter_transition, ext: m.alert.exit_transition } : null,
+      takeover: m.takeover ? { id: m.takeover.id, exp: m.takeover.expires_at } : null,
       show: m.show ? { id: m.show.id, cw: m.show.canvas_width, ch: m.show.canvas_height, bg: m.show.background_color } : null,
       regions: (m.regions || []).map(r => ({
         kind: r.kind, url: r.url, pl: r.playlist_id, tr: r.transition || null,
+        wt: r.widget_type || null, wc: r.widget_config || null,
         left: r.left, top: r.top, width: r.width, height: r.height, z: r.zindex,
         op: r.opacity, tp: r.transparent, fit: r.fit, sh: r.shuffle, mu: r.mute,
         css: r.css || "", fonts: r.fonts || [], html: r.html || "",
@@ -763,6 +769,8 @@
     const screenName = manifest.screen ? manifest.screen.name : screenId;
     const label = manifest.mode === "alert"
       ? `ALERT: ${manifest.alert?.headline || ""}`
+      : manifest.mode === "takeover"
+      ? `TAKEOVER: ${manifest.show?.name || manifest.takeover?.title || ""}`
       : (manifest.show ? manifest.show.name : "IDLE");
 
     if (isLocalKiosk && !isPreview && isStandaloneUrlManifest(manifest)) {
@@ -800,7 +808,7 @@
     const usePixels = Boolean(manifest.show && manifest.show.canvas_width && manifest.show.canvas_height);
     const regions = manifest.regions.slice().sort((a, b) => (a.zindex || 0) - (b.zindex || 0));
     const playlistRegions = regions.filter(r => r.kind === "playlist");
-    const hasHtmlOverlays = regions.some(r => r.kind === "html");
+    const hasHtmlOverlays = regions.some(r => r.kind === "html" || r.kind === "widget");
     const isFullScreenSinglePlaylist = (manifest.mode === "show" && playlistRegions.length === 1 && regions.length === 1 && !hasHtmlOverlays);
     const allowHwVideo = Boolean(hwCaps.hw_video) && playlistRegions.length === 1 && !hasHtmlOverlays && manifest.mode === "show";
 
@@ -847,6 +855,13 @@
         if (r.css) applyAllowedCss(inner, r.css);
         inner.innerHTML = sanitizeHtml(r.html || "");
         el.appendChild(inner);
+      } else if (r.kind === "widget") {
+        el.classList.add("widget-region");
+        el.style.display = "block";
+        if (window.OnDeckWidgets && typeof window.OnDeckWidgets.renderWidget === "function") {
+          const cleanup = window.OnDeckWidgets.renderWidget(el, r, { isLocalKiosk });
+          if (typeof cleanup === "function") widgetCleanups.push(cleanup);
+        }
       } else if (r.kind === "playlist") {
         playPlaylistRegion(el, r, allowHwVideo, isFullScreenSinglePlaylist);
       }
@@ -917,7 +932,8 @@
     if (atParam) return;
     const wsBase = resolveWsUrl();
     try {
-      ws = new WebSocket(wsBase);
+      const subprotocols = (!isPreview && wsToken) ? ["ondeck.v1", "ondeck-token." + wsToken] : undefined;
+      ws = subprotocols ? new WebSocket(wsBase, subprotocols) : new WebSocket(wsBase);
       ws.onopen = () => {
         wsConnected = true;
         wsRetryMs = 2000;

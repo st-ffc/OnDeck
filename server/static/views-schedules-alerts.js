@@ -292,6 +292,14 @@
         </div>
       </div>
 
+      <div class="card" style="padding:10px 14px;margin-bottom:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <strong style="font-size:12.5px;">What's Playing When?</strong>
+        <input type="date" class="input" id="sch-sim-date" value="${esc(isoDate(anchor))}" style="max-width:155px;padding:4px 8px;" />
+        <input type="time" class="input" id="sch-sim-time" value="12:30" style="max-width:115px;padding:4px 8px;" />
+        <button type="button" class="btn btn-sm btn-primary" id="sch-sim-run">Simulate</button>
+        <div id="sch-sim-out" style="flex:1;min-width:220px;font-size:12px;"></div>
+      </div>
+
       <div class="sched-layout">
         <div>
           <div class="toolbar" style="margin-bottom:10px;">
@@ -338,6 +346,34 @@
     if (scArea) scArea.scrollTop = 6 * pxPerHr;
 
     el.querySelector("#sch-back").addEventListener("click", () => navigate("schedules", { resetSchedule: true }));
+    const simRun = el.querySelector("#sch-sim-run");
+    if (simRun) simRun.addEventListener("click", async () => {
+      const sd = el.querySelector("#sch-sim-date").value;
+      const st = el.querySelector("#sch-sim-time").value || "12:00";
+      const outEl = el.querySelector("#sch-sim-out");
+      if (!sd) return;
+      outEl.innerHTML = `<span class="muted">Simulating...</span>`;
+      try {
+        const tType = isNamed ? "schedule" : "screen";
+        const tId = isNamed ? ns.id : sid;
+        const res = await api(`/api/schedules/simulate?target_type=${encodeURIComponent(tType)}&target_id=${encodeURIComponent(tId)}&at=${encodeURIComponent(`${sd}T${st}:00`)}`);
+        const winName = res.preempted_by
+          ? `<span class="pill pill-red">${esc(res.preempted_by)}</span>`
+          : (res.winning_content ? `<span class="pill pill-green">${esc(res.winning_content.name)}${res.winning_content.is_filler ? " (Filler)" : ""}</span>` : `<span class="pill pill-gray">Idle / Nothing</span>`);
+        const pwrBadge = (res.display_should_be_on === false) ? ` <span class="pill pill-amber">HDMI Scheduled OFF</span>` : "";
+        outEl.innerHTML = `At <strong>${esc(sd)} ${esc(st)}</strong>: ${winName}${pwrBadge} ${res.active_rule ? `<span class="muted">via "${esc(res.active_rule.name)}"</span>` : ""} <button type="button" class="orange-link" id="sch-sim-details" style="margin-left:6px;">Details</button>`;
+        const detBtn = outEl.querySelector("#sch-sim-details");
+        if (detBtn) detBtn.addEventListener("click", () => {
+          openModal({
+            title: `Schedule Simulation — ${res.target_name} (${sd} ${st})`,
+            size: "lg",
+            bodyHtml: `<div style="margin-bottom:10px;">Result: ${winName}${pwrBadge}</div><table class="yd-table"><thead><tr><th>Rule</th><th>Scope</th><th>Priority</th><th>Content</th><th>Status</th><th>Reason</th></tr></thead><tbody>${(res.evaluated_rules || []).map(x => `<tr><td><strong>${esc(x.name)}</strong></td><td class="muted">${esc(x.scope)}</td><td>p${x.priority}</td><td>${esc(x.content_name)}</td><td><span class="pill ${x.won ? "pill-green" : (x.matched ? "pill-amber" : "pill-gray")}">${x.won ? "WON" : (x.matched ? "Matched" : "No")}</span></td><td class="muted">${esc(x.reason)}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">No rules configured.</td></tr>`}</tbody></table>`,
+            footerHtml: `<button type="button" class="btn btn-primary" id="sim-close">Close</button>`,
+            onMount: (_b, f) => f.querySelector("#sim-close").addEventListener("click", closeModal),
+          });
+        });
+      } catch (err) { outEl.innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`; }
+    });
     const emBtn = el.querySelector("#sch-edit-meta-btn");
     if (emBtn && ns) emBtn.addEventListener("click", () => openNamedScheduleModal(ns));
     const pvBtn = el.querySelector("#sch-preview-btn");
@@ -438,6 +474,7 @@
     }
     const isEdit = Boolean(rule);
     const occDate = (prefill && prefill.occurrenceDate) || "";
+    let overrideMode = false;
     const todayStr = isoDate(new Date());
     const firstContentId = (state.shows[0] && state.shows[0].id) || (state.playlists[0] && state.playlists[0].id) || (state.media[0] && state.media[0].id) || "";
     const r = rule ? JSON.parse(JSON.stringify(rule)) : {
@@ -455,8 +492,14 @@
 
     const draw = () => {
       openModal({
-        title: isEdit ? `Edit Event — ${r.name}` : "New Schedule Event",
+        title: overrideMode ? `Override ${occDate} Only — ${r.name}` : (isEdit ? `Edit Event — ${r.name}` : "New Schedule Event"),
         bodyHtml: `
+          ${(isEdit && r.rule_type === "weekly" && occDate && !overrideMode) ? `
+            <div style="background:#fff7ed;border:1px solid #fdba74;border-radius:6px;padding:8px 10px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;">
+              <span>Editing recurring occurrence on <strong>${esc(occDate)}</strong></span>
+              <button type="button" class="btn btn-sm btn-primary" id="sr-override-one-btn">Edit Only ${esc(occDate)}</button>
+            </div>` : ""}
+          ${overrideMode ? `<div style="background:#eff6ff;border:1px solid #93c5fd;border-radius:6px;padding:8px 10px;margin-bottom:10px;font-size:12px;">Saving will skip <strong>${esc(occDate)}</strong> on the recurring series and create a one-time override for just this date.</div>` : ""}
           <div class="yd-section-title">Settings</div>
           <div class="form-field"><label>Event Name*</label><input class="input" id="sr-name" value="${esc(r.name)}" placeholder="e.g. Friday Lunch" /></div>
           <div class="form-field"><label>Content*</label><div id="sr-content-picker"></div></div>
@@ -506,6 +549,24 @@
         `,
         onMount: (body, ft) => {
           body.querySelector("#sr-name").addEventListener("input", (e) => { r.name = e.target.value; });
+          const ovBtn = body.querySelector("#sr-override-one-btn");
+          if (ovBtn) ovBtn.addEventListener("click", () => {
+            overrideMode = true;
+            const st = r.start_time || "09:00";
+            const en = r.end_time || "17:00";
+            let endDate = occDate;
+            if (st > en) {
+              const dt = new Date(`${occDate}T12:00:00`);
+              dt.setDate(dt.getDate() + 1);
+              endDate = isoDate(dt);
+            }
+            r.rule_type = "once";
+            r.start_at = `${occDate}T${st}:00`;
+            r.end_at = `${endDate}T${en}:00`;
+            r.name = `${r.name} (${occDate})`;
+            r.priority = Math.max(Number(r.priority || 20) + 10, 30);
+            draw();
+          });
           O.mountContentPicker(body.querySelector("#sr-content-picker"), {
             value: r.show_id || "",
             allowEmpty: false,
@@ -577,6 +638,22 @@
             if (!payload.name) return toast("Event name required.", "err");
             if (!payload.show_id) return toast("Select a content item to schedule.", "err");
             try {
+              if (overrideMode && rule && occDate) {
+                await api(`/api/schedules/${rule.id}/override-date`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    date: occDate,
+                    name: payload.name,
+                    start_at: payload.start_at,
+                    end_at: payload.end_at,
+                    show_id: payload.show_id,
+                    priority: payload.priority,
+                  }),
+                });
+                closeModal(); toast(`Created single-date override for ${occDate}`, "ok"); await loadAll();
+                return;
+              }
               if (isEdit) await api(`/api/schedules/${r.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
               else await api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
               closeModal(); toast(`Saved event "${payload.name}"`, "ok"); await loadAll();

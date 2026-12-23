@@ -131,10 +131,33 @@ CREATE TABLE IF NOT EXISTS revoked_sessions (
     exp INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS media_folders (
+    name TEXT PRIMARY KEY,
+    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS screen_takeovers (
+    id TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    content_id TEXT,
+    url TEXT,
+    message_title TEXT,
+    message_body TEXT,
+    message_bg TEXT DEFAULT '#0f172a',
+    message_fg TEXT DEFAULT '#ffffff',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_schedule_rules_screen ON schedule_rules(screen_id);
 CREATE INDEX IF NOT EXISTS idx_screens_yodeck_id ON screens(yodeck_screen_id);
 CREATE INDEX IF NOT EXISTS idx_screens_ip ON screens(ip);
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_takeovers_active ON screen_takeovers(active, expires_at);
 """
 
 
@@ -189,6 +212,10 @@ def init_db(db_path: Optional[Path] = None) -> None:
             ("network_config_json", "TEXT DEFAULT '{}'"),
             ("reported_ip", "TEXT"),
             ("device_token_hash", "TEXT"),
+            ("telemetry_json", "TEXT DEFAULT '{}'"),
+            ("telemetry_updated_at", "TEXT"),
+            ("working_hours_json", "TEXT DEFAULT '{}'"),
+            ("watchdog_allow_reboot", "INTEGER DEFAULT 0"),
         ]
         for col, col_def in add_cols:
             if col not in existing_cols:
@@ -232,6 +259,16 @@ def init_db(db_path: Optional[Path] = None) -> None:
         if "skip_dates_json" not in sr_cols:
             conn.execute("ALTER TABLE schedule_rules ADD COLUMN skip_dates_json TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_schedule_rules_sched ON schedule_rules(schedule_id)")
+
+        grp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(screen_groups)").fetchall()}
+        if "working_hours_json" not in grp_cols:
+            conn.execute("ALTER TABLE screen_groups ADD COLUMN working_hours_json TEXT DEFAULT '{}'")
+
+        med_cols = {r["name"] for r in conn.execute("PRAGMA table_info(media)").fetchall()}
+        if "folder" not in med_cols:
+            conn.execute("ALTER TABLE media ADD COLUMN folder TEXT NOT NULL DEFAULT ''")
+        if "tags_json" not in med_cols:
+            conn.execute("ALTER TABLE media ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
         conn.commit()
     finally:
         conn.close()
@@ -274,20 +311,27 @@ def row_to_screen(row: sqlite3.Row) -> Dict[str, Any]:
         "current_playing": row["current_playing"],
         "uptime": row["uptime"],
         "agent_version": row["agent_version"],
+        "telemetry": _loads(row["telemetry_json"], {}) if "telemetry_json" in keys else {},
+        "telemetry_updated_at": row["telemetry_updated_at"] if "telemetry_updated_at" in keys else None,
+        "working_hours": _loads(row["working_hours_json"], {}) if "working_hours_json" in keys else {},
+        "watchdog_allow_reboot": bool(row["watchdog_allow_reboot"]) if ("watchdog_allow_reboot" in keys and row["watchdog_allow_reboot"] is not None) else False,
     }
 
 
 def row_to_group(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "key": row["key"],
         "id": row["id"],
         "name": row["name"],
         "description": row["description"] or "",
         "screen_ids": _loads(row["screen_ids_json"], []),
+        "working_hours": _loads(row["working_hours_json"], {}) if "working_hours_json" in keys else {},
     }
 
 
 def row_to_media(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "type": row["type"],
@@ -303,7 +347,28 @@ def row_to_media(row: sqlite3.Row) -> Dict[str, Any]:
         "valid_slots": _loads(row["valid_slots_json"], None),
         "sha256": row["sha256"],
         "bytes": row["bytes"],
+        "folder": (row["folder"] or "") if "folder" in keys else "",
+        "tags": _loads(row["tags_json"], []) if "tags_json" in keys else [],
         "created_at": row["created_at"],
+    }
+
+
+def row_to_takeover(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "target_type": row["target_type"],
+        "target_id": row["target_id"],
+        "content_type": row["content_type"],
+        "content_id": row["content_id"],
+        "url": row["url"],
+        "message_title": row["message_title"] or "",
+        "message_body": row["message_body"] or "",
+        "message_bg": row["message_bg"] or "#0f172a",
+        "message_fg": row["message_fg"] or "#ffffff",
+        "created_by": row["created_by"] or "",
+        "created_at": row["created_at"],
+        "expires_at": row["expires_at"],
+        "active": bool(row["active"]),
     }
 
 
@@ -426,6 +491,23 @@ def bump_pending_changes(conn: sqlite3.Connection, delta: int = 1) -> int:
 
 def reset_pending_changes(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR REPLACE INTO kv_state (key, value) VALUES ('pending_changes', '0')")
+
+
+def get_kv_json(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
+    row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (str(key),)).fetchone()
+    if not row:
+        return default
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return default
+
+
+def set_kv_json(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_state (key, value) VALUES (?, ?)",
+        (str(key), json.dumps(value)),
+    )
 
 
 def log_activity(

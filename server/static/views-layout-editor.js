@@ -163,6 +163,10 @@
   function regionDisplayName(r, idx, plMap) {
     if (!r) return `Layer #${idx + 1}`;
     if (r.kind === "playlist") return (plMap[r.playlist_id] && plMap[r.playlist_id].name) || "Playlist";
+    if (r.kind === "widget") {
+      const names = { clock: "Live Clock", countdown: "Countdown", qrcode: "QR Code", ticker: "Ticker", weather: "Weather" };
+      return names[r.widget_type] || "Widget";
+    }
     if (r.kind === "url") {
       try { return new URL(r.url).hostname; } catch { return r.url || "Web Page"; }
     }
@@ -353,6 +357,9 @@
       } else if (r.kind === "url") {
         const su = safeHttpUrl(r.url || "");
         inner = su ? `<iframe src="${esc(su)}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;background:#fff;"></iframe>` : `<div style="color:#f87171;font-size:12px;padding:8px;">Invalid URL</div>`;
+      } else if (r.kind === "widget") {
+        const rIdx = (draft.regions || []).indexOf(r);
+        inner = `<div class="prev-widget" data-pwidx="${rIdx}" style="width:${r.width || 400}px;height:${r.height || 160}px;transform:scale(${sc});transform-origin:top left;"></div>`;
       } else if (r.kind === "html") {
         const tmp = document.createElement("div");
         tmp.className = "canvas-region-html";
@@ -362,10 +369,23 @@
       }
       return `<div style="position:absolute;left:${rx}px;top:${ry}px;width:${rw}px;height:${rh}px;z-index:${r.zindex || 0};opacity:${op};overflow:hidden;">${inner}</div>`;
     }).join("");
+    const cleanups = [];
     openModal({
       title: `Preview Layout — ${draft.name} (${cw}×${ch})`,
       size: "wide",
       bodyHtml: `<div style="display:flex;align-items:center;justify-content:center;background:#0f172a;padding:18px;border-radius:8px;overflow:auto;"><div style="position:relative;width:${fw}px;height:${fh}px;background:${esc(bg)};box-shadow:0 12px 32px rgba(0,0,0,0.6);overflow:hidden;">${items}</div></div>`,
+      onMount: (body) => {
+        if (window.OnDeckWidgets && typeof window.OnDeckWidgets.renderWidget === "function") {
+          body.querySelectorAll(".prev-widget").forEach(node => {
+            const r = (draft.regions || [])[Number(node.dataset.pwidx)];
+            if (r) {
+              const fn = window.OnDeckWidgets.renderWidget(node, r, { isLocalKiosk: false });
+              if (typeof fn === "function") cleanups.push(fn);
+            }
+          });
+        }
+      },
+      onClose: () => { cleanups.forEach(fn => { try { fn(); } catch {} }); },
     });
   }
 
@@ -420,6 +440,8 @@
         inner = th ? `<img src="${esc(th.thumb_url)}" style="width:100%;height:100%;object-fit:${objFit};pointer-events:none;display:block;" />` : `<div style="color:#cbd5e1;font-size:11px;padding:8px;">${esc(pl ? pl.name : r.playlist_id)}</div>`;
       } else if (r.kind === "url") {
         inner = `<div style="width:100%;height:100%;background:#0f172a;color:#93c5fd;font-size:11px;padding:8px;display:flex;align-items:center;justify-content:center;text-align:center;">Web: ${esc(dispName)}</div>`;
+      } else if (r.kind === "widget") {
+        inner = `<div class="canvas-region-widget" data-widx="${idx}" style="width:${r.width || 400}px;height:${r.height || 160}px;transform:scale(${scale});transform-origin:top left;pointer-events:none;"></div>`;
       } else if (r.kind === "html") {
         const tmp = document.createElement("div");
         tmp.className = "canvas-region-html";
@@ -608,6 +630,14 @@
         <button type="button" class="pop-item" data-ins-shape="rounded">${ICO.shapeRounded}<span>Rounded Card</span></button>
         <button type="button" class="pop-item" data-ins-shape="circle">${ICO.shapeCircle}<span>Circle</span></button>
         <button type="button" class="pop-item" data-ins-shape="line">${ICO.shapeLine}<span>Divider Line</span></button>
+      </div>
+      <div class="ctx-popover rail-pop${activePop === "rail-widget" ? "" : " hidden"}" data-pop="rail-widget">
+        <div style="font-weight:700;font-size:12px;margin-bottom:8px;">Dynamic Widgets</div>
+        <button type="button" class="pop-item" data-ins-widget="clock"><span>🕒 Live Clock</span></button>
+        <button type="button" class="pop-item" data-ins-widget="countdown"><span>⏳ Countdown Timer</span></button>
+        <button type="button" class="pop-item" data-ins-widget="qrcode"><span>◼ QR Code</span></button>
+        <button type="button" class="pop-item" data-ins-widget="ticker"><span>↔ Scrolling Ticker</span></button>
+        <button type="button" class="pop-item" data-ins-widget="weather"><span>⛅ Local Weather</span></button>
       </div>`;
 
     const sortedLayers = regs.map((r, idx) => ({ r, idx })).sort((a, b) => (b.r.zindex || 0) - (a.r.zindex || 0));
@@ -663,6 +693,62 @@
         </div>` : ""}
       ${selReg.kind === "playlist" ? `<div class="form-field"><label>Playlist</label><select class="select" id="le-pl">${state.playlists.map(p => `<option value="${esc(p.id)}" ${selReg.playlist_id === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></div>` : ""}
       ${selReg.kind === "url" ? `<div class="form-field"><label>Web URL</label><input class="input" id="le-url" value="${esc(selReg.url || "")}" /></div>` : ""}
+      ${selReg.kind === "widget" ? (() => {
+        const wt = selReg.widget_type || "clock";
+        const wc = selReg.widget_config || {};
+        if (wt === "clock") return `
+          <div class="yd-section-title" style="margin-top:4px;">Clock Settings</div>
+          <div class="form-field"><label>Label (optional)</label><input class="input le-wc" data-k="label" value="${esc(wc.label || "")}" /></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Format</label><select class="select le-wc" data-k="format"><option value="12h" ${wc.format !== "24h" ? "selected" : ""}>12-hour</option><option value="24h" ${wc.format === "24h" ? "selected" : ""}>24-hour</option></select></div>
+            <div class="form-field" style="margin:0;"><label>Font Size</label><input type="number" class="input le-wc" data-k="font_size" value="${wc.font_size || 64}" /></div>
+          </div>
+          <div style="display:flex;gap:12px;margin-bottom:8px;"><label class="day-check"><input type="checkbox" class="le-wc-cb" data-k="show_seconds" ${wc.show_seconds ? "checked" : ""} /> Seconds</label><label class="day-check"><input type="checkbox" class="le-wc-cb" data-k="show_date" ${wc.show_date !== false ? "checked" : ""} /> Date</label></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Text</label><input type="color" class="input le-wc" data-k="color" value="${esc(rgbToHex(wc.color || "#ffffff", "#ffffff"))}" style="height:34px;padding:2px;" /></div>
+            <div class="form-field" style="margin:0;"><label>Background</label><input class="input le-wc" data-k="bg_color" value="${esc(wc.bg_color || "rgba(0,0,0,0.55)")}" /></div>
+          </div>`;
+        if (wt === "countdown") return `
+          <div class="yd-section-title" style="margin-top:4px;">Countdown Settings</div>
+          <div class="form-field"><label>Title</label><input class="input le-wc" data-k="title" value="${esc(wc.title || "Countdown")}" /></div>
+          <div class="form-field"><label>Target Date/Time (ISO)</label><input type="datetime-local" class="input le-wc" data-k="target_iso" value="${esc(String(wc.target_iso || "").slice(0, 16))}" /></div>
+          <div class="form-field"><label>Text When Reached</label><input class="input le-wc" data-k="expired_text" value="${esc(wc.expired_text || "Event Started!")}" /></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Accent</label><input type="color" class="input le-wc" data-k="accent_color" value="${esc(rgbToHex(wc.accent_color || "#f97316", "#f97316"))}" style="height:34px;padding:2px;" /></div>
+            <div class="form-field" style="margin:0;"><label>Font Size</label><input type="number" class="input le-wc" data-k="font_size" value="${wc.font_size || 56}" /></div>
+          </div>`;
+        if (wt === "qrcode") return `
+          <div class="yd-section-title" style="margin-top:4px;">QR Code Settings</div>
+          <div class="form-field"><label>URL / Text Value</label><input class="input le-wc" data-k="value" value="${esc(wc.value || "https://featherfallscasino.com")}" /></div>
+          <div class="form-field"><label>Caption (optional)</label><input class="input le-wc" data-k="label" value="${esc(wc.label || "")}" /></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Foreground</label><input type="color" class="input le-wc" data-k="fg_color" value="${esc(rgbToHex(wc.fg_color || "#0f172a", "#0f172a"))}" style="height:34px;padding:2px;" /></div>
+            <div class="form-field" style="margin:0;"><label>Background</label><input type="color" class="input le-wc" data-k="bg_color" value="${esc(rgbToHex(wc.bg_color || "#ffffff", "#ffffff"))}" style="height:34px;padding:2px;" /></div>
+          </div>`;
+        if (wt === "ticker") return `
+          <div class="yd-section-title" style="margin-top:4px;">Ticker Settings</div>
+          <div class="form-field"><label>Scrolling Text</label><textarea class="textarea le-wc" data-k="text" style="min-height:60px;">${esc(wc.text || "")}</textarea></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Speed (px/s)</label><input type="number" class="input le-wc" data-k="speed_px_sec" value="${wc.speed_px_sec || 90}" /></div>
+            <div class="form-field" style="margin:0;"><label>Font Size</label><input type="number" class="input le-wc" data-k="font_size" value="${wc.font_size || 36}" /></div>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Text</label><input type="color" class="input le-wc" data-k="color" value="${esc(rgbToHex(wc.color || "#ffffff", "#ffffff"))}" style="height:34px;padding:2px;" /></div>
+            <div class="form-field" style="margin:0;"><label>Background</label><input class="input le-wc" data-k="bg_color" value="${esc(wc.bg_color || "rgba(15,23,42,0.9)")}" /></div>
+          </div>`;
+        if (wt === "weather") return `
+          <div class="yd-section-title" style="margin-top:4px;">Weather Settings</div>
+          <div class="form-field"><label>Location Label</label><input class="input le-wc" data-k="location" value="${esc(wc.location || "Oroville, CA")}" /></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Latitude</label><input type="number" step="0.0001" class="input le-wc" data-k="lat" value="${wc.lat ?? 39.4860}" /></div>
+            <div class="form-field" style="margin:0;"><label>Longitude</label><input type="number" step="0.0001" class="input le-wc" data-k="lon" value="${wc.lon ?? -121.5220}" /></div>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="form-field" style="margin:0;"><label>Units</label><select class="select le-wc" data-k="units"><option value="fahrenheit" ${wc.units !== "celsius" ? "selected" : ""}>°F</option><option value="celsius" ${wc.units === "celsius" ? "selected" : ""}>°C</option></select></div>
+            <label class="day-check" style="margin-top:18px;"><input type="checkbox" class="le-wc-cb" data-k="show_forecast" ${wc.show_forecast !== false ? "checked" : ""} /> 3-day forecast</label>
+          </div>`;
+        return "";
+      })() : ""}
       <div class="yd-section-title" style="margin-top:4px;">Position &amp; Size</div>
       <div class="form-grid" style="margin-bottom:8px;">
         <div class="form-field" style="margin:0;"><label>X</label><input type="number" class="input" id="le-left" value="${selReg.left || 0}" /></div>
@@ -766,6 +852,10 @@
           <button type="button" class="tool-rail-btn ${activePop === "rail-shape" ? "active" : ""}" data-rail="rail-shape">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="10" width="9" height="9" rx="1"/><circle cx="16" cy="8" r="4"/></svg>
             <span>Shapes</span>
+          </button>
+          <button type="button" class="tool-rail-btn ${activePop === "rail-widget" ? "active" : ""}" data-rail="rail-widget">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><circle cx="17" cy="17" r="4"/></svg>
+            <span>Widgets</span>
           </button>
           ${railPopsHtml}
         </div>
@@ -1028,6 +1118,56 @@
         html: "",
       });
       state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
+    }));
+
+    // Mount live widget previews inside the editor canvas
+    if (window.OnDeckWidgets && typeof window.OnDeckWidgets.renderWidget === "function") {
+      el.querySelectorAll(".canvas-region-widget").forEach(node => {
+        const idx = Number(node.dataset.widx);
+        const r = regs[idx];
+        if (r && r.kind === "widget") {
+          window.OnDeckWidgets.renderWidget(node, r, { isLocalKiosk: false });
+        }
+      });
+    }
+
+    el.querySelectorAll("[data-ins-widget]").forEach(b => b.addEventListener("click", () => {
+      snapshot();
+      const wt = b.dataset.insWidget;
+      const presets = {
+        clock: { w: 420, h: 170, cfg: { format: "12h", show_seconds: false, show_date: true, timezone: (state.health && state.health.timezone) || "America/Los_Angeles", font_size: 64, color: "#ffffff", bg_color: "rgba(0,0,0,0.6)", border_radius: 14, label: "" } },
+        countdown: { w: 620, h: 240, cfg: { title: "Upcoming Event", target_iso: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16), expired_text: "Happening Now!", show_seconds: true, color: "#ffffff", accent_color: "#f97316", bg_color: "rgba(15,23,42,0.88)", border_radius: 16, font_size: 56 } },
+        qrcode: { w: 260, h: 300, cfg: { value: "https://featherfallscasino.com", label: "Scan Me", fg_color: "#0f172a", bg_color: "#ffffff", border_radius: 14 } },
+        ticker: { w: cw, h: 86, cfg: { text: "Welcome to Feather Falls Casino & Lodge — Good Luck!", speed_px_sec: 90, font_size: 36, font_weight: "600", color: "#ffffff", bg_color: "rgba(15,23,42,0.92)", separator: "  •  " } },
+        weather: { w: 440, h: 300, cfg: { location: "Oroville, CA", lat: 39.4860, lon: -121.5220, units: "fahrenheit", show_forecast: true, color: "#ffffff", accent_color: "#38bdf8", bg_color: "rgba(15,23,42,0.88)", border_radius: 16 } },
+      };
+      const pr = presets[wt] || presets.clock;
+      regs.push({
+        kind: "widget",
+        widget_type: wt,
+        left: wt === "ticker" ? 0 : Math.round((cw - pr.w) / 2),
+        top: wt === "ticker" ? ch - pr.h : Math.round((ch - pr.h) / 2),
+        width: pr.w, height: pr.h, zindex: regs.length + 6,
+        transparent: false, opacity: 1,
+        widget_config: pr.cfg,
+      });
+      state.selectedRegionIdx = regs.length - 1; activePop = null; renderLayoutEditor(el);
+    }));
+
+    // Widget property inspector bindings
+    el.querySelectorAll(".le-wc").forEach(inp => inp.addEventListener("change", () => {
+      if (!selReg || selReg.kind !== "widget") return;
+      selReg.widget_config = selReg.widget_config || {};
+      const k = inp.dataset.k;
+      const v = inp.type === "number" ? Number(inp.value) : inp.value;
+      selReg.widget_config[k] = v;
+      renderLayoutEditor(el);
+    }));
+    el.querySelectorAll(".le-wc-cb").forEach(cb => cb.addEventListener("change", () => {
+      if (!selReg || selReg.kind !== "widget") return;
+      selReg.widget_config = selReg.widget_config || {};
+      selReg.widget_config[cb.dataset.k] = cb.checked;
+      renderLayoutEditor(el);
     }));
 
     // Color swatch popovers

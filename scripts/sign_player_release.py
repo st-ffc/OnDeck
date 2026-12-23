@@ -21,7 +21,7 @@ PLAYER_DIR = ROOT_DIR / "player"
 DEFAULT_KEY = Path(os.environ.get("ONDECK_SIGNING_KEY_PATH") or "/home/mis/.config/ondeck/update-signing-key.pem")
 DEFAULT_PUB = PLAYER_DIR / "update_signing_pub.pem"
 DEFAULT_OUT = PLAYER_DIR / "release_sigs.json"
-RELEASE_FILES = ("agent.py", "ondeck-switch")
+RELEASE_FILES = ("agent.py", "ondeck-switch", "ondeck-wifi-watchdog")
 
 
 def sha256_file(path: Path) -> str:
@@ -99,6 +99,7 @@ def main() -> int:
     parser.add_argument("--pub", type=Path, default=DEFAULT_PUB, help="ECDSA P-256 public key PEM.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Signature manifest JSON output path.")
     parser.add_argument("--verify-only", action="store_true", help="Verify existing release_sigs.json without signing.")
+    parser.add_argument("--force", action="store_true", help="Re-sign all release files even if unchanged.")
     args = parser.parse_args()
 
     if args.verify_only:
@@ -113,23 +114,48 @@ def main() -> int:
         print(f"Error: public key not found: {args.pub}", file=sys.stderr)
         return 1
 
+    existing_files = {}
+    if not args.force and args.out.is_file():
+        try:
+            old_data = json.loads(args.out.read_text(encoding="utf-8"))
+            if old_data.get("algorithm") == "ecdsa-sha256" and isinstance(old_data.get("files"), dict):
+                existing_files = old_data["files"]
+        except Exception:
+            existing_files = {}
+
     entries = {}
+    resigned = []
     for fn in RELEASE_FILES:
         fp = PLAYER_DIR / fn
         if not fp.is_file():
             print(f"Error: missing release file: {fp}", file=sys.stderr)
             return 1
         sha = sha256_file(fp)
-        sig_b64 = sign_file(fp, args.key)
-        verify_file(fp, args.pub, sig_b64)
-        entries[fn] = {"sha256": sha, "sig_b64": sig_b64}
+        prev = existing_files.get(fn)
+        reused = False
+        if not args.force and isinstance(prev, dict) and prev.get("sha256") == sha and prev.get("sig_b64"):
+            try:
+                verify_file(fp, args.pub, str(prev["sig_b64"]))
+                entries[fn] = {"sha256": sha, "sig_b64": str(prev["sig_b64"])}
+                reused = True
+            except Exception:
+                reused = False
+        if not reused:
+            sig_b64 = sign_file(fp, args.key)
+            verify_file(fp, args.pub, sig_b64)
+            entries[fn] = {"sha256": sha, "sig_b64": sig_b64}
+            resigned.append(fn)
+
+    if not resigned and set(existing_files.keys()) == set(entries.keys()):
+        print(f"[OK] All release signatures already up to date in {args.out}")
+        return 0
 
     manifest = {"algorithm": "ecdsa-sha256", "files": entries}
     tmp = args.out.with_suffix(".tmp")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o644)
     os.replace(tmp, args.out)
-    print(f"[OK] Signed {len(entries)} files -> {args.out}")
+    print(f"[OK] Signed {len(resigned)} changed file(s) ({', '.join(resigned) or 'manifest synced'}) -> {args.out}")
     return 0
 
 

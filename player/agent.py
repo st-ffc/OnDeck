@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.3.3"
+AGENT_VERSION = "1.4.0"
 DEFAULT_CONFIG_PATH = "/etc/ondeck-agent/config.json"
 
 UPDATE_SIGNING_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
@@ -158,6 +158,228 @@ def get_uptime_sec():
         return None
 
 
+def _read_watchdog_allow_reboot():
+    conf = "/etc/ondeck/wifi-watchdog.conf"
+    if not os.path.isfile(conf):
+        return False
+    try:
+        with open(conf, "r") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("ALLOW_REBOOT="):
+                    return s.split("=", 1)[1].strip() == "1"
+    except Exception:
+        pass
+    return False
+
+
+def collect_telemetry():
+    """Collect lightweight hardware, Wi-Fi, storage, and HDMI telemetry (Python 3.7+)."""
+    t = {}
+    # CPU temperature
+    try:
+        tz_path = "/sys/class/thermal/thermal_zone0/temp"
+        if os.path.isfile(tz_path):
+            with open(tz_path, "r") as f:
+                t["cpu_temp_c"] = round(float(f.read().strip()) / 1000.0, 1)
+    except Exception:
+        pass
+
+    # Root disk usage
+    try:
+        st = os.statvfs("/")
+        total_b = st.f_blocks * st.f_frsize
+        free_b = st.f_bavail * st.f_frsize
+        if total_b > 0:
+            t["disk_total_mb"] = int(total_b / (1024 * 1024))
+            t["disk_free_mb"] = int(free_b / (1024 * 1024))
+            t["disk_used_pct"] = round(100.0 * (1.0 - float(free_b) / float(total_b)), 1)
+    except Exception:
+        pass
+
+    # Memory usage
+    try:
+        mem_total = None
+        mem_avail = None
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = float(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = float(line.split()[1])
+        if mem_total and mem_avail is not None and mem_total > 0:
+            t["mem_used_pct"] = round(100.0 * (1.0 - mem_avail / mem_total), 1)
+    except Exception:
+        pass
+
+    # Active network interface & Wi-Fi signal/band
+    try:
+        eth_carrier = "0"
+        if os.path.isfile("/sys/class/net/eth0/carrier"):
+            with open("/sys/class/net/eth0/carrier", "r") as f:
+                eth_carrier = f.read().strip()
+        if eth_carrier == "1":
+            p_ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", "eth0"], capture_output=True, timeout=3)
+            if p_ip.returncode == 0 and p_ip.stdout.strip():
+                t["net_type"] = "ethernet"
+    except Exception:
+        pass
+
+    if "net_type" not in t and os.path.isdir("/sys/class/net/wlan0"):
+        t["net_type"] = "wifi"
+    if t.get("net_type") == "wifi":
+        try:
+            p_iw = subprocess.run(["iw", "dev", "wlan0", "link"], capture_output=True, timeout=3)
+            if p_iw.returncode == 0:
+                txt = (p_iw.stdout or b"").decode("utf-8", errors="ignore")
+                m_ssid = re.search(r"SSID:\s*(.+)", txt)
+                if m_ssid:
+                    t["wifi_ssid"] = m_ssid.group(1).strip()
+                m_sig = re.search(r"signal:\s*(-?\d+)\s*dBm", txt)
+                if m_sig:
+                    t["wifi_rssi_dbm"] = int(m_sig.group(1))
+                m_freq = re.search(r"freq:\s*(\d+)", txt)
+                if m_freq:
+                    freq = int(m_freq.group(1))
+                    t["wifi_freq_mhz"] = freq
+                    t["wifi_band"] = "5GHz" if freq >= 4900 else "2.4GHz"
+        except Exception:
+            pass
+
+    # HDMI connection & power state
+    try:
+        drm_root = "/sys/class/drm"
+        if os.path.isdir(drm_root):
+            found = False
+            for name in sorted(os.listdir(drm_root)):
+                if "HDMI" not in name.upper():
+                    continue
+                st_p = os.path.join(drm_root, name, "status")
+                if os.path.isfile(st_p):
+                    with open(st_p, "r") as f:
+                        val = f.read().strip().lower()
+                    if val == "connected":
+                        t["hdmi_connected"] = True
+                        found = True
+                        break
+                    elif val == "disconnected":
+                        found = False
+            if "hdmi_connected" not in t:
+                for name in sorted(os.listdir(drm_root)):
+                    if "HDMI" in name.upper() and os.path.isfile(os.path.join(drm_root, name, "status")):
+                        t["hdmi_connected"] = False
+                        break
+        if os.path.exists("/usr/bin/vcgencmd") or os.path.exists("/bin/vcgencmd"):
+            p_pw = subprocess.run(["vcgencmd", "display_power"], capture_output=True, timeout=3)
+            if p_pw.returncode == 0:
+                out_pw = (p_pw.stdout or b"").decode("utf-8", errors="ignore").strip()
+                if "=1" in out_pw:
+                    t["display_power"] = "on"
+                elif "=0" in out_pw:
+                    t["display_power"] = "off"
+    except Exception:
+        pass
+
+    t["watchdog_allow_reboot"] = _read_watchdog_allow_reboot()
+    return t
+
+
+def _parse_hhmm_minutes(val):
+    try:
+        parts = str(val or "").strip().split(":")
+        h = int(parts[0])
+        m = int(parts[1]) if len(parts) > 1 else 0
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except Exception:
+        pass
+    return None
+
+
+def _eval_working_hours_local(wh):
+    """Evaluate working_hours dict against local system time. Returns True/False or None if disabled."""
+    if not isinstance(wh, dict) or not wh.get("enabled"):
+        return None
+    windows = wh.get("windows") or []
+    if not isinstance(windows, list) or not windows:
+        return True
+    now_lt = time.localtime()
+    today = now_lt.tm_wday  # 0=Mon..6=Sun
+    yesterday = (today - 1) % 7
+    cur_min = now_lt.tm_hour * 60 + now_lt.tm_min
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        days_raw = w.get("days") if w.get("days") is not None else (w.get("days_of_week") or [])
+        days = set()
+        for d in days_raw:
+            try:
+                days.add(int(d))
+            except Exception:
+                pass
+        if not days:
+            continue
+        st = _parse_hhmm_minutes(w.get("start") or w.get("on_time"))
+        en = _parse_hhmm_minutes(w.get("end") or w.get("off_time"))
+        if st is None or en is None:
+            continue
+        if st == en:
+            if today in days:
+                return True
+        elif st < en:
+            if today in days and st <= cur_min < en:
+                return True
+        else:
+            if (today in days and cur_min >= st) or (yesterday in days and cur_min < en):
+                return True
+    return False
+
+
+def _set_local_display_power(turn_on):
+    """Set HDMI display power using Wayland wlr-randr -> X11/vcgencmd -> CEC."""
+    flag = "on" if turn_on else "off"
+    try:
+        wl_dir = "/run/ondeck-wayland"
+        wl_done = False
+        if os.path.isdir(wl_dir):
+            socks = [n for n in sorted(os.listdir(wl_dir)) if n.startswith("wayland-") and not n.endswith(".lock")]
+            if socks:
+                env = dict(os.environ)
+                env["XDG_RUNTIME_DIR"] = wl_dir
+                env["WAYLAND_DISPLAY"] = socks[0]
+                p_out = subprocess.run(["wlr-randr"], env=env, capture_output=True, timeout=5)
+                if p_out.returncode == 0:
+                    for line in (p_out.stdout or b"").decode("utf-8", errors="ignore").splitlines():
+                        if line and not line[0].isspace():
+                            out_name = line.split()[0]
+                            rc = subprocess.call(
+                                ["wlr-randr", "--output", out_name, "--on" if turn_on else "--off"],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                            )
+                            if rc == 0:
+                                wl_done = True
+        if not wl_done:
+            x_env = dict(os.environ)
+            x_env["DISPLAY"] = ":0"
+            if turn_on:
+                subprocess.call(["vcgencmd", "display_power", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                subprocess.call(["xset", "dpms", "force", "on"], env=x_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                subprocess.call(["xset", "-dpms", "s", "off", "s", "noblank"], env=x_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            else:
+                subprocess.call(["xset", "+dpms"], env=x_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                subprocess.call(["xset", "dpms", "force", "off"], env=x_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                subprocess.call(["vcgencmd", "display_power", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        for cec_dev in ("/dev/cec0", "/dev/cec1"):
+            if os.path.exists(cec_dev):
+                arg = "--image-view-on" if turn_on else "--standby"
+                subprocess.call(["cec-ctl", "-d", cec_dev, "--to", "0", arg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        log.info("[WORKING-HOURS] Set HDMI display power -> %s", flag.upper())
+        return True
+    except Exception as exc:
+        log.warning("[WORKING-HOURS] Display power %s failed: %s", flag, exc)
+        return False
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -180,6 +402,7 @@ class SelfUpdater(object):
         self.server_url = cfg["server_url"].rstrip("/")
         self.agent_path = agent_path or cfg.get("agent_path") or os.path.realpath(__file__)
         self.switch_path = switch_path or cfg.get("switch_path") or "/usr/local/bin/ondeck-switch"
+        self.watchdog_path = cfg.get("watchdog_path") or "/usr/local/bin/ondeck-wifi-watchdog"
         self.cache_dir = cfg["cache_dir"]
         self.jitter = jitter
         self.state_file = os.path.join(self.cache_dir, "update_state.json")
@@ -436,6 +659,42 @@ class SelfUpdater(object):
                 pass
             return False
 
+    def _update_watchdog(self, target_sha, target_sig=""):
+        if not target_sha or not os.path.isfile(self.watchdog_path):
+            return False
+        if not os.access(os.path.dirname(self.watchdog_path) or ".", os.W_OK):
+            return False
+        try:
+            cur_sha = sha256_file(self.watchdog_path)
+        except Exception:
+            cur_sha = ""
+        if cur_sha == target_sha:
+            return False
+        if self._is_cooled_down("wd:" + target_sha):
+            return False
+        tmp = self.watchdog_path + ".new"
+        try:
+            self._download_file("ondeck-wifi-watchdog", tmp)
+            if sha256_file(tmp) != target_sha:
+                raise ValueError("ondeck-wifi-watchdog SHA-256 mismatch")
+            self._verify_signature(tmp, target_sig, "ondeck-wifi-watchdog")
+            rc = subprocess.call(["bash", "-n", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            if rc != 0:
+                raise ValueError("ondeck-wifi-watchdog failed bash -n syntax check")
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, self.watchdog_path)
+            log.info("[AUTO-UPDATE] Updated %s to %s", self.watchdog_path, target_sha[:8])
+            return True
+        except Exception as exc:
+            log.warning("[AUTO-UPDATE] Failed to update ondeck-wifi-watchdog: %s", exc)
+            self._mark_failed("wd:" + target_sha)
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except Exception:
+                pass
+            return False
+
     def needs_check(self, hint_meta):
         if not isinstance(hint_meta, dict) or not self.cfg.get("auto_update", True):
             return False
@@ -443,11 +702,18 @@ class SelfUpdater(object):
             return False
         ag_sha = (hint_meta.get("agent_sha256") or "").strip()
         sw_sha = (hint_meta.get("switch_sha256") or "").strip()
+        wd_sha = (hint_meta.get("watchdog_sha256") or "").strip()
         if ag_sha and ag_sha != self.local_agent_sha and not self._is_cooled_down("ag:" + ag_sha):
             return True
         if sw_sha and os.path.isfile(self.switch_path) and not self._is_cooled_down("sw:" + sw_sha):
             try:
                 if sha256_file(self.switch_path) != sw_sha:
+                    return True
+            except Exception:
+                pass
+        if wd_sha and os.path.isfile(self.watchdog_path) and not self._is_cooled_down("wd:" + wd_sha):
+            try:
+                if sha256_file(self.watchdog_path) != wd_sha:
                     return True
             except Exception:
                 pass
@@ -469,6 +735,10 @@ class SelfUpdater(object):
         self._update_switch(
             (meta.get("switch_sha256") or "").strip(),
             (meta.get("switch_sig_b64") or "").strip(),
+        )
+        self._update_watchdog(
+            (meta.get("watchdog_sha256") or "").strip(),
+            (meta.get("watchdog_sig_b64") or "").strip(),
         )
         return self._update_agent(
             (meta.get("agent_sha256") or "").strip(),
@@ -1508,6 +1778,7 @@ class AgentState(object):
             "current_playing": playing,
             "player_mode": "ondeck",
             "agent_version": agent_version_label or AGENT_VERSION,
+            "telemetry": collect_telemetry(),
         }).encode("utf-8")
         url = "%s/api/player/%s/heartbeat" % (
             self.cfg["server_url"],
@@ -1679,6 +1950,38 @@ def make_handler(state, hw):
                 with state.lock:
                     data = state.manifest or {"mode": "idle", "regions": [], "poll_interval_sec": 5}
                 self._send_json(data)
+                return
+
+            if path == "/local/weather":
+                qs = parsed.query
+                safe_key = hashlib.sha256(qs.encode("utf-8")).hexdigest()[:16]
+                cache_fp = os.path.join(state.ui_cache_dir, "weather_%s.json" % safe_key)
+                body = None
+                try:
+                    url = "%s/api/widgets/weather%s" % (state.cfg["server_url"], ("?" + qs) if qs else "")
+                    req = urllib.request.Request(url, headers=_auth_headers(state.cfg))
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        body = resp.read()
+                    try:
+                        _atomic_write_bytes(cache_fp, body)
+                    except Exception:
+                        pass
+                except Exception:
+                    if os.path.isfile(cache_fp):
+                        try:
+                            with open(cache_fp, "rb") as f:
+                                body = f.read()
+                        except Exception:
+                            body = None
+                if body is None:
+                    self.send_error(502, "Weather unavailable")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if path == "/local/resume":
@@ -2141,8 +2444,6 @@ class KioskController(object):
         ws_base = cfg["server_url"].replace("https://", "wss://").replace("http://", "ws://")
         ws_url = "%s/ws/player/%s" % (ws_base, urllib.parse.quote(str(cfg["screen_id"])))
         dev_tok = str(cfg.get("device_token") or "").strip()
-        if dev_tok:
-            ws_url = ws_url + "?token=" + urllib.parse.quote(dev_tok, safe="")
         local_tok = getattr(state, "local_token", "") if state is not None else ""
         self.player_url = "http://127.0.0.1:%d/player?screen_id=%s&manifest_url=/local/manifest&ws_url=%s&local_token=%s" % (
             port,
@@ -2150,6 +2451,8 @@ class KioskController(object):
             urllib.parse.quote(ws_url, safe=""),
             urllib.parse.quote(local_tok, safe=""),
         )
+        if dev_tok:
+            self.player_url += "&ws_token=" + urllib.parse.quote(dev_tok, safe="")
         self._lock = threading.Lock()
         self._nav_lock = threading.Lock()
         self._nav_gen = 0
@@ -2487,12 +2790,32 @@ def main():
     next_sync = boot_at + (3 if kiosk.is_external_active() else sync_int)
     next_hb = boot_at + hb_int
     next_upd = boot_at + upd_int
+    next_wh = boot_at + 15.0
+    last_wh_power = None
 
     while not stop_event.is_set():
         now = time.monotonic()
         if not boot_reset_done and (now - boot_at) >= 60.0:
             updater.reset_boot_counter()
             boot_reset_done = True
+        if now >= next_wh:
+            next_wh = now + 30.0
+            try:
+                with state.lock:
+                    cur_m = state.manifest
+                if isinstance(cur_m, dict):
+                    desired_on = None
+                    if cur_m.get("mode") == "alert":
+                        desired_on = True
+                    else:
+                        desired_on = _eval_working_hours_local(cur_m.get("working_hours"))
+                    if desired_on is not None and desired_on != last_wh_power:
+                        _set_local_display_power(desired_on)
+                        last_wh_power = desired_on
+                    elif desired_on is None:
+                        last_wh_power = None
+            except Exception as exc:
+                log.warning("Working hours check failed: %s", exc)
         eff_sync_int = 3 if kiosk.is_external_active() else sync_int
         if next_sync > now + eff_sync_int:
             next_sync = now + eff_sync_int

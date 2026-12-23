@@ -1,0 +1,51 @@
+# Example off-PVC daily backup CronJob for OnDeck.
+# Pulls a WAL-safe tar.gz (ondeck.db + ssh_known_hosts + manifest.json) over HTTP
+# using the existing API token — avoids ReadWriteOnce PVC Multi-Attach conflicts.
+#
+# Customize the destination volume/upload command (NFS, S3/MinIO, SMB, rsync, etc.)
+# before applying:
+#   kubectl apply -f k8s/40-backup-cronjob.yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ondeck-daily-backup
+  namespace: ondeck
+spec:
+  schedule: "15 3 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: curlimages/curl:8.10.1
+              env:
+                - name: ONDECK_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: ondeck-secrets
+                      key: api-token
+              command:
+                - sh
+                - -ec
+                - |
+                  STAMP="$(date -u +%Y%m%d-%H%M%S)"
+                  OUT="/backups/ondeck-backup-${STAMP}.tar.gz"
+                  curl -fsSL \
+                    -H "Authorization: Token ${ONDECK_API_TOKEN}" \
+                    "http://ondeck.ondeck.svc.cluster.local:8080/api/admin/backup" \
+                    -o "${OUT}"
+                  echo "Saved ${OUT} ($(wc -c < "${OUT}") bytes)"
+                  # Retain last 30 daily backups
+                  ls -1t /backups/ondeck-backup-*.tar.gz 2>/dev/null | tail -n +31 | xargs -r rm -f
+              volumeMounts:
+                - name: offcluster-backups
+                  mountPath: /backups
+          volumes:
+            - name: offcluster-backups
+              # Replace with your NFS / SMB / backup PVC mount
+              emptyDir: {}

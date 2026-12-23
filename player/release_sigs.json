@@ -2,12 +2,16 @@
   "algorithm": "ecdsa-sha256",
   "files": {
     "agent.py": {
-      "sha256": "d217a8b9b021f4a22bd755b89971c77bf602593c18cf8e78aadb272a84f16dd1",
-      "sig_b64": "MEUCIEsmTy5WfZFi0drLSE/vKOryP6vTgqX4cOriw2Mp7auqAiEAhvUgG2WKS4jSti3qXIjNjflWBLh5p0fkMKSO07kbBuw="
+      "sha256": "1a69b06201d571a5f0750e7109dc80ca78307b626699dcd9fb364d354af53588",
+      "sig_b64": "MEYCIQDaedeP/cQGZzqlSl/pjUGYMMdv9w14ESPE2STbaxHhSwIhAN29dKi4O66XGwY5J588MUzY7nkxXHXgzJFHo8RuV3Mk"
     },
     "ondeck-switch": {
       "sha256": "a36d02e1e82badf0934600b7ff97bf188c2ea4348e5dbcc754e569f0d9ac84b8",
       "sig_b64": "MEUCIEA10JgFs3oXgYlZVSxPwBg4nMcDPQk+38PJV/kkeIH1AiEAn0kC+TQnnLDFGcydyFiLS5tSx8ZzqvfUryWA5XPIJNc="
+    },
+    "ondeck-wifi-watchdog": {
+      "sha256": "a7b351866704653b68ae5f1887ca1df8a4d3f5f7f15f378cebc77b4ad18742c8",
+      "sig_b64": "MEUCIQD5c2f2aHyAK67Ksduu5E0XJTn8019QGfeJtSVNhDL9ZAIgHwQCO7++LaM2hZINni2aXwIxqV6/jvngNRUlwViZhcY="
     }
   }
 }

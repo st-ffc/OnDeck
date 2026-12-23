@@ -29,6 +29,7 @@ _VALID_DEVICE_COMMANDS = {
     "set_volume",
     "set_display",
     "set_network",
+    "set_watchdog",
 }
 
 _locks_guard = threading.Lock()
@@ -1159,6 +1160,17 @@ elif action == "device_action":
             'if [ -z "$CTL" ]; then echo "Updated config (no ALSA mixer control found)"; exit 0; fi; '
             + mute_cmd
         )
+    elif cname == "set_watchdog":
+        allow_rb = "1" if opts.get("watchdog_allow_reboot") else "0"
+        fails = max(6, min(120, int(opts.get("watchdog_reboot_after_fails") or 15)))
+        conf_body = f"ALLOW_REBOOT={allow_rb}\nREBOOT_AFTER_FAILS={fails}\n"
+        conf_b64 = base64.b64encode(conf_body.encode("ascii")).decode("ascii")
+        cmd = (
+            f"mkdir -p /etc/ondeck && "
+            f"python3 -c 'import base64; open(\"/etc/ondeck/wifi-watchdog.conf\",\"wb\").write(base64.b64decode(\"{conf_b64}\"))' && "
+            f"chmod 644 /etc/ondeck/wifi-watchdog.conf && "
+            f"echo 'Watchdog config updated (ALLOW_REBOOT={allow_rb}, REBOOT_AFTER_FAILS={fails})'"
+        )
     elif cname == "set_network":
         net_opts = {
             "ethernet_dhcp": bool(opts.get("ethernet_dhcp", True)),
@@ -1327,6 +1339,8 @@ def run_remote_action(
     wifi_hidden: Optional[bool] = None,
     wifi_5ghz: Optional[bool] = None,
     ntp_servers: Optional[str] = None,
+    watchdog_allow_reboot: Optional[bool] = None,
+    watchdog_reboot_after_fails: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute fleet actions on a Raspberry Pi via the configured SSH jump box."""
     clean_ip = _validate_ip(ip)
@@ -1376,6 +1390,12 @@ def run_remote_action(
                 opts["resolution"] = res_clean
             if not opts.get("rotation") and not opts.get("resolution"):
                 raise ValueError("Provide rotation and/or resolution")
+        elif command == "set_watchdog":
+            opts["watchdog_allow_reboot"] = bool(watchdog_allow_reboot)
+            try:
+                opts["watchdog_reboot_after_fails"] = max(6, min(120, int(watchdog_reboot_after_fails or 15)))
+            except (TypeError, ValueError):
+                opts["watchdog_reboot_after_fails"] = 15
         elif command == "set_network":
             clean_ssid = (wifi_ssid or "").strip()
             if wifi_enabled is True:
@@ -1733,6 +1753,8 @@ def run_device_action(
     wifi_hidden: Optional[bool] = None,
     wifi_5ghz: Optional[bool] = None,
     ntp_servers: Optional[str] = None,
+    watchdog_allow_reboot: Optional[bool] = None,
+    watchdog_reboot_after_fails: Optional[int] = None,
 ) -> Dict[str, Any]:
     return run_remote_action(
         ip,
@@ -1751,6 +1773,8 @@ def run_device_action(
         wifi_hidden=wifi_hidden,
         wifi_5ghz=wifi_5ghz,
         ntp_servers=ntp_servers,
+        watchdog_allow_reboot=watchdog_allow_reboot,
+        watchdog_reboot_after_fails=watchdog_reboot_after_fails,
     )
 
 

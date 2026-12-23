@@ -12,6 +12,7 @@
     layouts: "Layouts",
     schedules: "Schedules",
     alerts: "Emergency Alerts",
+    settings: "Settings & Health",
     activity: "Audit Log",
   };
 
@@ -49,13 +50,16 @@
     // Media
     mediaType: "",
     mediaSearch: "",
+    mediaFolder: "__all__",
     mediaExpiredOnly: false,
+    mediaUnusedOnly: false,
     mediaSort: "name",
     mediaViewMode: "list",
     mediaSelected: new Set(),
     editingMediaId: null,
     mediaDraft: null,
     mediaTab: "basic",
+    mediaFolders: [],
     // Playlists
     playlistSearch: "",
     playlistViewMode: "list",
@@ -113,7 +117,11 @@
     media: [],
     schedules: [],
     alerts: [],
+    takeovers: [],
     activities: [],
+    settingsTab: "health",
+    monitorData: null,
+    backupsData: null,
   };
 
   // Theme
@@ -814,7 +822,7 @@
 
   async function loadAll() {
     const myGen = ++_loadGen;
-    const [health, screens, groups, playlists, shows, media, schedules, alerts, activities, tplData, namedSchedules] = await Promise.all([
+    const [health, screens, groups, playlists, shows, media, schedules, alerts, activities, tplData, namedSchedules, takeovers, mediaFolders] = await Promise.all([
       api("/api/health"),
       api("/api/screens"),
       api("/api/groups"),
@@ -826,6 +834,8 @@
       api("/api/activities?limit=200"),
       api("/api/layout-templates").catch(() => ({ categories: [], templates: [] })),
       api("/api/named-schedules").catch(() => []),
+      api("/api/takeovers").catch(() => []),
+      api("/api/media-folders").catch(() => []),
     ]);
     if (myGen !== _loadGen) return;
     Object.assign(state, {
@@ -833,6 +843,8 @@
       layoutTemplates: (tplData && Array.isArray(tplData.templates)) ? tplData.templates : [],
       layoutTemplateCategories: (tplData && Array.isArray(tplData.categories)) ? tplData.categories : [],
       namedSchedules: Array.isArray(namedSchedules) ? namedSchedules : [],
+      takeovers: Array.isArray(takeovers) ? takeovers : [],
+      mediaFolders: Array.isArray(mediaFolders) ? mediaFolders : [],
     });
     if (isMIS() && !state.provisionDefaults) {
       api("/api/provision/defaults").then(d => { state.provisionDefaults = d; }).catch(() => {});
@@ -918,7 +930,7 @@
     return Boolean(state.user);
   }
 
-  const VALID_VIEWS = new Set(["dashboard", "screens", "media", "playlists", "layouts", "schedules", "alerts", "activity"]);
+  const VALID_VIEWS = new Set(["dashboard", "screens", "media", "playlists", "layouts", "schedules", "alerts", "settings", "activity"]);
 
   function serializeRouteHash() {
     const v = VALID_VIEWS.has(state.view) ? state.view : "dashboard";
@@ -946,6 +958,9 @@
     }
     if (v === "alerts" && state.alertsTab && state.alertsTab !== "alerts") {
       return `#alerts?tab=${encodeURIComponent(state.alertsTab)}`;
+    }
+    if (v === "settings" && state.settingsTab && state.settingsTab !== "health") {
+      return `#settings?tab=${encodeURIComponent(state.settingsTab)}`;
     }
     return `#${v}`;
   }
@@ -983,6 +998,8 @@
       else opts.resetSchedule = true;
     } else if (view === "alerts" && qp.get("tab")) {
       opts.alertsTab = qp.get("tab");
+    } else if (view === "settings" && qp.get("tab")) {
+      opts.settingsTab = qp.get("tab");
     }
     return { view, opts };
   }
@@ -1002,7 +1019,7 @@
   }
 
   function navigate(view, opts = {}) {
-    if (view === "alerts" && !isMIS()) view = "dashboard";
+    if ((view === "alerts" || view === "settings") && !isMIS()) view = "dashboard";
     const prevView = state.view;
     const prevScreenId = state.selectedScreenId;
     state.view = view;
@@ -1010,6 +1027,7 @@
     if (opts.globalGroup !== undefined) state.globalGroup = opts.globalGroup;
     if (opts.mediaType !== undefined) state.mediaType = opts.mediaType;
     if (opts.alertsTab !== undefined) state.alertsTab = opts.alertsTab;
+    if (opts.settingsTab !== undefined) state.settingsTab = opts.settingsTab;
 
     if (opts.selectedScreenId !== undefined) {
       if (state.selectedScreenId !== opts.selectedScreenId) {
@@ -1108,6 +1126,7 @@
       case "layouts": V.renderLayouts && V.renderLayouts(); break;
       case "schedules": V.renderSchedules && V.renderSchedules(); break;
       case "alerts": V.renderAlerts && V.renderAlerts(); break;
+      case "settings": V.renderSettings && V.renderSettings(); break;
       case "activity": V.renderAuditLog && V.renderAuditLog(); break;
     }
   }
